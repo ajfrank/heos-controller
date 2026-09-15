@@ -94,12 +94,18 @@ export default function App() {
 
   async function setActiveZones(zones) {
     // Capture prior selection so we can roll back the optimistic toggle when
-    // HEOS rejects the regroup. Without rollback the checkmark stays on a
-    // zone the server never accepted.
+    // the server rejects it outright (unknown zone, request failed).
     const prior = snap.activeZones;
     setSnap((cur) => ({ ...cur, activeZones: zones }));
     try {
-      await api.setActive(zones);
+      const r = await api.setActive(zones);
+      // partial:true means the server kept the selection but HEOS wouldn't
+      // pre-group (a speaker still waking, most often). Playback re-applies
+      // the group with force anyway, so this is a heads-up, not a failure —
+      // a toast, not a banner, and emphatically not a rollback. Rolling back
+      // here used to make zones un-selectable on a cold start, which blocked
+      // playing anything at all.
+      if (r?.partial) showToast('Speakers still waking — try playing anyway');
     } catch (e) {
       setSnap((cur) => ({ ...cur, activeZones: prior }));
       // Raw "HEOS X timed out" is technical and unactionable. Translate to

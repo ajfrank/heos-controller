@@ -2,7 +2,7 @@
 // M5: per-player calls should fan out in parallel.
 
 import { describe, it, expect, vi } from 'vitest';
-import { initHeosState, refreshDeviceCache } from '../../server/app.js';
+import { initHeosState, refreshDeviceCache, _resetDeviceCacheAbsence } from '../../server/app.js';
 import { State } from '../../server/state.js';
 
 function fakeHeos({ getVolumeDelay = 0, getNowPlayingDelay = 0 } = {}) {
@@ -156,5 +156,57 @@ describe('refreshDeviceCache', () => {
     const spotify = { getDevices: vi.fn().mockResolvedValue([{ id: 'd-bar', name: 'Bar' }]) };
     await refreshDeviceCache({ spotify, state, persist });
     expect(writeSpy).not.toHaveBeenCalled();
+  });
+
+  // Absence from state.players is a weak signal: a speaker that naps past
+  // player-cache.js's 30s grace window drops out of the list, and pruning on
+  // the next 60s poll would delete the cached device id for exactly the
+  // speaker that most needs a wake path on the following cold start.
+  it('retains a cached id for a pid that has only just gone missing', async () => {
+    _resetDeviceCacheAbsence();
+    const state = new State();
+    state.setPlayers([{ pid: '1', name: 'Bar' }]); // pid 2 has dropped off
+    const persist = inMemPersist({ 'spotify-devices.json': { '1': 'd-bar', '2': 'd-porch' } });
+    const spotify = { getDevices: vi.fn().mockResolvedValue([{ id: 'd-bar', name: 'Bar' }]) };
+    await refreshDeviceCache({ spotify, state, persist });
+    expect(persist.store['spotify-devices.json']).toEqual({ '1': 'd-bar', '2': 'd-porch' });
+  });
+
+  it('prunes a cached id once the pid has been absent past the grace period', async () => {
+    _resetDeviceCacheAbsence();
+    const state = new State();
+    state.setPlayers([{ pid: '1', name: 'Bar' }]);
+    const persist = inMemPersist({ 'spotify-devices.json': { '1': 'd-bar', '2': 'd-porch' } });
+    const spotify = { getDevices: vi.fn().mockResolvedValue([{ id: 'd-bar', name: 'Bar' }]) };
+
+    // First poll starts the clock but keeps the entry.
+    await refreshDeviceCache({ spotify, state, persist });
+    expect(persist.store['spotify-devices.json']).toHaveProperty('2');
+
+    // Jump past the 30-minute retention window; the next poll collects it.
+    vi.setSystemTime(new Date(Date.now() + 31 * 60 * 1000));
+    await refreshDeviceCache({ spotify, state, persist });
+    expect(persist.store['spotify-devices.json']).toEqual({ '1': 'd-bar' });
+    vi.useRealTimers();
+  });
+
+  it('resets the absence clock when a pid reappears', async () => {
+    _resetDeviceCacheAbsence();
+    const state = new State();
+    const persist = inMemPersist({ 'spotify-devices.json': { '1': 'd-bar', '2': 'd-porch' } });
+    const spotify = { getDevices: vi.fn().mockResolvedValue([{ id: 'd-bar', name: 'Bar' }]) };
+
+    state.setPlayers([{ pid: '1', name: 'Bar' }]); // 2 missing — clock starts
+    await refreshDeviceCache({ spotify, state, persist });
+
+    state.setPlayers([{ pid: '1', name: 'Bar' }, { pid: '2', name: 'Porch' }]); // back
+    await refreshDeviceCache({ spotify, state, persist });
+
+    // Missing again, but the clock restarted — well short of the window.
+    state.setPlayers([{ pid: '1', name: 'Bar' }]);
+    vi.setSystemTime(new Date(Date.now() + 31 * 60 * 1000));
+    await refreshDeviceCache({ spotify, state, persist });
+    expect(persist.store['spotify-devices.json']).toHaveProperty('2', 'd-porch');
+    vi.useRealTimers();
   });
 });

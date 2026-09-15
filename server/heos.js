@@ -14,6 +14,12 @@ const SSDP_ADDR = '239.255.255.250';
 const SSDP_PORT = 1900;
 const SSDP_TARGET = 'urn:schemas-denon-com:device:ACT-Denon:1';
 const SSDP_TIMEOUT_MS = 3000;
+// Multicast is unreliable by design — a single M-SEARCH datagram that gets
+// dropped (or that lands before a speaker has finished joining the network
+// after a power blip) means discovery fails and the whole bootstrap backs off
+// for 5s+. Re-probing inside the same window costs three tiny UDP packets and
+// turns most cold-boot races into a first-try success.
+const SSDP_PROBE_DELAYS_MS = [0, 500, 1200];
 
 // Discover a HEOS speaker IP via SSDP M-SEARCH. Resolves to the first responder's IP.
 function discover() {
@@ -28,18 +34,26 @@ function discover() {
     );
 
     let resolved = false;
+    const probeTimers = [];
+    const clearProbes = () => {
+      for (const t of probeTimers) clearTimeout(t);
+      probeTimers.length = 0;
+    };
     const timer = setTimeout(() => {
       if (!resolved) {
+        clearProbes();
         sock.close();
         reject(new Error(`No HEOS speaker responded to SSDP within ${SSDP_TIMEOUT_MS}ms`));
       }
     }, SSDP_TIMEOUT_MS);
 
     sock.on('message', (buf, rinfo) => {
+      if (resolved) return;
       const text = buf.toString('utf8');
       if (text.includes(SSDP_TARGET) || text.includes('ACT-Denon')) {
         resolved = true;
         clearTimeout(timer);
+        clearProbes();
         sock.close();
         resolve(rinfo.address);
       }
@@ -47,18 +61,30 @@ function discover() {
 
     sock.on('error', (err) => {
       clearTimeout(timer);
+      clearProbes();
       try { sock.close(); } catch {}
       reject(err);
     });
 
     sock.bind(0, () => {
-      sock.send(msg, 0, msg.length, SSDP_PORT, SSDP_ADDR, (err) => {
-        if (err) {
-          clearTimeout(timer);
-          sock.close();
-          reject(err);
-        }
-      });
+      // Only the FIRST probe's send error is fatal — it means the socket or
+      // the route is broken. A later probe failing (or racing the close after
+      // a successful resolve) is noise; the timeout is the real backstop.
+      for (const delay of SSDP_PROBE_DELAYS_MS) {
+        const fire = () => {
+          if (resolved) return;
+          sock.send(msg, 0, msg.length, SSDP_PORT, SSDP_ADDR, (err) => {
+            if (err && delay === 0 && !resolved) {
+              clearTimeout(timer);
+              clearProbes();
+              sock.close();
+              reject(err);
+            }
+          });
+        };
+        if (delay === 0) fire();
+        else probeTimers.push(setTimeout(fire, delay));
+      }
     });
   });
 }
@@ -78,6 +104,14 @@ class HeosClient extends EventEmitter {
     // HEOS guarantees in-order response on a single connection.
     this.pending = [];
     this.reconnectTimer = null;
+    // Reconnect is only armed once a socket has actually come up. A client
+    // whose very first connect fails is never returned by getHeos(), so
+    // nobody holds a reference to it — letting it self-reconnect would leave
+    // an orphan looping forever while the bootstrap builds a fresh client on
+    // its own retry. That stacks N speaker-connected clients after N boot
+    // retries, each re-running register_for_change_events. See
+    // _scheduleReconnect.
+    this._everConnected = false;
   }
 
   /** @param {string} host - HEOS speaker IP. Opens the TCP connection and subscribes to change events. */
@@ -107,10 +141,17 @@ class HeosClient extends EventEmitter {
           try { sock.destroy(); } catch {}
         });
         this.socket = sock;
+        this._everConnected = true;
         this.emit('connected', this.host);
         resolve();
       };
-      const onError = (err) => reject(err);
+      // Initial-connect failure: tear the socket down so it can't linger, and
+      // leave _everConnected false so the 'close' that follows doesn't arm a
+      // reconnect loop on a client the caller is about to discard.
+      const onError = (err) => {
+        try { sock.destroy(); } catch {}
+        reject(err);
+      };
 
       sock.once('connect', onConnect);
       sock.once('error', onError);
@@ -143,6 +184,10 @@ class HeosClient extends EventEmitter {
 
   _scheduleReconnect() {
     if (this.reconnectTimer || !this.host) return;
+    // Never armed before the first successful connect — see the constructor.
+    // The bootstrap's own retry ladder (server/index.js) owns recovery until
+    // then, and it's the only thing holding a usable reference to us.
+    if (!this._everConnected) return;
     this.reconnectTimer = setTimeout(async () => {
       this.reconnectTimer = null;
       try {
@@ -442,7 +487,16 @@ class HeosClient extends EventEmitter {
     // a slave's endpoint and HEOS doesn't mirror. Forcing setGroup heals both.
     // Still routes through the retry ladder — EID7/EID11/EID13 during a wake
     // must not fail the user's tap regardless of which path we took.
-    if (force) {
+    //
+    // Multi-pid ONLY. A single-pid set_group is rejected by HEOS with
+    // syserrno=-9 when that pid isn't currently grouped (quirk #2, see the
+    // note above), which surfaces to the user as "These zones can't be
+    // grouped together" and fails the play tap outright. That's the common
+    // cold-start shape: a two-speaker zone whose second speaker hasn't
+    // rejoined the mesh resolves to one pid. Solo sets fall through to the
+    // diff path below, whose single-pid branch already does the right thing
+    // (ungroup only if currently a slave, otherwise no-op).
+    if (force && pids.length > 1) {
       return this._setGroupWithRetries(pids, null);
     }
 

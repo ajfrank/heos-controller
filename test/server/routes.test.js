@@ -55,18 +55,23 @@ describe('POST /api/zones/active', () => {
     expect(heos.applyGroup).toHaveBeenCalledWith(['1', '2']);
   });
 
-  it('500s with the heos error message when applyGroup throws', async () => {
+  // Pre-grouping at selection time is an optimization, not a precondition:
+  // /api/play re-applies the group with force:true right before playback. So a
+  // failed applyGroup reports partial success and KEEPS the selection.
+  //
+  // This reverses the old rollback-and-500 behaviour, which was actively
+  // harmful on a cold start: a speaker still waking makes set_group fail, the
+  // zone toggle snaps back off, and the user can never select a zone at all —
+  // so they can never reach the play tap that would have healed it.
+  it('reports partial success with the heos error message when applyGroup throws', async () => {
     const { app, state } = buildTestApp({ heos: { applyGroup: vi.fn().mockRejectedValue(new Error('group fail')) } });
     seedPlayersAndZones(state, [{ pid: '1', name: 'A' }]);
     const res = await request(app).post('/api/zones/active').send({ zones: ['A'] });
-    expect(res.status).toBe(500);
-    expect(res.body.error).toBe('group fail');
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ ok: true, partial: true, warning: 'group fail' });
   });
 
-  // T1.2: client+server stay consistent on applyGroup failure. Without rollback,
-  // a 500 leaves state.activeZones holding zones the user already abandoned,
-  // and the next /api/play acts on stale zones.
-  it('rolls back state.activeZones when applyGroup rejects', async () => {
+  it('keeps the new selection when applyGroup rejects (no rollback)', async () => {
     const { app, state } = buildTestApp({
       heos: { applyGroup: vi.fn().mockRejectedValue(new Error('syserrno=-9')) },
     });
@@ -76,20 +81,22 @@ describe('POST /api/zones/active', () => {
     );
     state.setActiveZones(['Upstairs']);
     const res = await request(app).post('/api/zones/active').send({ zones: ['Upstairs', 'Porch'] });
-    expect(res.status).toBe(500);
-    // setActiveZones was attempted optimistically, then reverted to the prior selection.
-    expect(state.activeZones).toEqual(['Upstairs']);
+    expect(res.status).toBe(200);
+    expect(res.body.partial).toBe(true);
+    // The user's intent stands — /api/play will force the group itself.
+    expect(state.activeZones).toEqual(['Upstairs', 'Porch']);
   });
 
-  it('rolls back to an empty selection when no zones were previously active', async () => {
+  it('keeps a first-ever selection when applyGroup rejects', async () => {
     const { app, state } = buildTestApp({
       heos: { applyGroup: vi.fn().mockRejectedValue(new Error('boom')) },
     });
     seedPlayersAndZones(state, [{ pid: '1', name: 'A' }]);
     // No prior selection.
     const res = await request(app).post('/api/zones/active').send({ zones: ['A'] });
-    expect(res.status).toBe(500);
-    expect(state.activeZones).toEqual([]);
+    expect(res.status).toBe(200);
+    expect(res.body.partial).toBe(true);
+    expect(state.activeZones).toEqual(['A']);
   });
 
   // M3: stale clients can submit zone names the server no longer knows about.
@@ -183,7 +190,10 @@ describe('POST /api/zones/active', () => {
     rejectFirstApply(new Error('HEOS busy'));
 
     const [r1, r2] = await Promise.all([p1, p2]);
-    expect(r1.status).toBe(500);
+    // The failed in-flight call now reports partial success rather than 500 —
+    // the selection is kept either way (see the applyGroup-rejects cases above).
+    expect(r1.status).toBe(200);
+    expect(r1.body.partial).toBe(true);
     expect(r2.status).toBe(200);
     expect(applyGroup).toHaveBeenCalledTimes(2);
     expect(state.activeZones).toEqual(['B']);
@@ -417,6 +427,76 @@ describe('POST /api/play', () => {
     expect(res.body.error).toMatch(/aren't visible to Spotify/);
     // Stale entry pruned so we don't keep retrying it on every play tap.
     expect(store['spotify-devices.json']).toEqual({});
+  });
+
+  // Cold-start repro. A Connect daemon that just woke needs a beat before
+  // Spotify will accept it as the playback target, so PUT /me/player/play
+  // answers NO_ACTIVE_DEVICE for a second or two even though the device_id is
+  // perfectly good. Retry instead of failing the tap.
+  it('retries the post-wake play when the daemon is still coming up', async () => {
+    const { app, state, spotify, store } = buildTestApp({
+      spotify: {
+        play: vi.fn()
+          .mockRejectedValueOnce(new Error('Spotify API /me/player/play failed: 404 NO_ACTIVE_DEVICE'))
+          .mockResolvedValue(undefined),
+      },
+    });
+    store['spotify-devices.json'] = { '1': 'd-bar' };
+    seed(state, [{ pid: '1', name: 'Bar' }], ['Bar']);
+    spotify.getDevices.mockResolvedValue([]);
+
+    const res = await request(app).post('/api/play').send({ uri: 'spotify:track:abc' });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ ok: true, via: 'spotify-connect-wake' });
+    expect(spotify.play).toHaveBeenCalledTimes(2);
+    // Same device both times — this was never a stale-id problem.
+    expect(spotify.play).toHaveBeenNthCalledWith(2, 'd-bar', expect.any(Object));
+    expect(store['spotify-devices.json']).toEqual({ '1': 'd-bar' });
+  });
+
+  // The cache entry is the ONLY way to wake a sleeping speaker. Deleting it
+  // because the daemon was slow (rather than because Spotify rejected the id)
+  // left every later tap falling through to the no-leader 404 with no way back
+  // short of picking the speaker in the Spotify app.
+  it('keeps the cached deviceId when the wake play never lands, and 404s actionably', async () => {
+    const { app, state, spotify, store } = buildTestApp({
+      spotify: {
+        play: vi.fn().mockRejectedValue(
+          new Error('Spotify API /me/player/play failed: 404 NO_ACTIVE_DEVICE'),
+        ),
+      },
+    });
+    store['spotify-devices.json'] = { '1': 'd-bar' };
+    seed(state, [{ pid: '1', name: 'Bar' }], ['Bar']);
+    spotify.getDevices.mockResolvedValue([]);
+
+    const res = await request(app).post('/api/play').send({ uri: 'spotify:track:abc' });
+    expect(res.status).toBe(404);
+    // Says "didn't wake up in time", not "we have no cached ID" — we have one.
+    expect(res.body.error).toMatch(/didn't wake up in time/);
+    expect(res.body.error).not.toMatch(/don't have a cached ID/);
+    // Transfer succeeded, so the id is good — it must survive for the next tap.
+    expect(store['spotify-devices.json']).toEqual({ '1': 'd-bar' });
+    // Full ladder was walked before giving up.
+    expect(spotify.play).toHaveBeenCalledTimes(3);
+  });
+
+  // The live path has no wake excuse — Spotify already listed the device, so
+  // the same error means something genuinely wrong. Fail fast, no ladder.
+  it('does not retry the play ladder on the live path', async () => {
+    const { app, state, spotify } = buildTestApp({
+      spotify: {
+        play: vi.fn().mockRejectedValue(
+          new Error('Spotify API /me/player/play failed: 404 NO_ACTIVE_DEVICE'),
+        ),
+      },
+    });
+    seed(state, [{ pid: '1', name: 'Bar' }], ['Bar']);
+    spotify.getDevices.mockResolvedValue([{ id: 'd-bar', name: 'Bar' }]);
+
+    const res = await request(app).post('/api/play').send({ uri: 'spotify:track:abc' });
+    expect(res.status).toBe(500);
+    expect(spotify.play).toHaveBeenCalledTimes(1);
   });
 
   it('recovers a stale-cache wake failure by re-resolving via a fresh getDevices and retrying', async () => {

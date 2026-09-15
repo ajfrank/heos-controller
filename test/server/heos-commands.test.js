@@ -168,6 +168,30 @@ describe('HeosClient.applyGroup', () => {
     expect(sock.written.some((w) => w.includes('group/set_group?pid=1111,2222'))).toBe(true);
   });
 
+  // Cold-start repro for the "These zones can't be grouped together" toast.
+  // /api/play always passes force:true, but HEOS rejects set_group with a
+  // single not-currently-grouped pid (syserrno=-9, quirk #2) — so forcing a
+  // solo set would fail the play tap outright. A two-speaker zone resolves to
+  // one pid whenever its second speaker hasn't rejoined the mesh, which is
+  // exactly the cold-start shape. force must NOT bypass the single-pid guard.
+  it('force:true on a single already-solo pid issues no set_group', async () => {
+    const { client, sock } = await connectedClient();
+    sock.onWrite(() => FRAME.getGroups_empty);
+    await client.applyGroup([1111], { force: true });
+    expect(sock.written.some((w) => w.includes('group/set_group'))).toBe(false);
+  });
+
+  // ...but a solo request for a pid that IS currently a slave must still break
+  // it out of its group — otherwise Spotify Connect audio routes to a group
+  // leader that isn't the speaker the user picked.
+  it('force:true on a single grouped pid still breaks it out', async () => {
+    const { client, sock } = await connectedClient();
+    let call = 0;
+    sock.onWrite(() => (call++ === 0 ? FRAME.getGroups_kitchenLR : FRAME.setGroup_success));
+    await client.applyGroup([1111], { force: true });
+    expect(sock.written.some((w) => w.includes('group/set_group?pid=1111'))).toBe(true);
+  });
+
   // Build a command-name-aware onWrite handler so tests don't break when the
   // sequence injects extra reads (e.g. the get_play_state pause-regroup-resume
   // path). `setGroupResponses` is consumed in order on each set_group write.

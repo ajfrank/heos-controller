@@ -13,6 +13,11 @@
 Description=HEOS Controller
 After=network-online.target
 Wants=network-online.target
+# Throttle: after 5 failures in 5 minutes, hold the unit `failed` so a tight
+# crash loop doesn't pin the CPU or fill journald on the SD card. These MUST
+# live in [Unit] — systemd ignores them in [Service] and logs "Unknown lvalue".
+StartLimitBurst=5
+StartLimitIntervalSec=300
 
 [Service]
 Type=simple
@@ -22,13 +27,21 @@ WorkingDirectory=/home/pi/heos-controller
 # surfaces the existing "Spotify isn't connected" banner instead of failing
 # to start with a confusing systemd error.
 EnvironmentFile=-/home/pi/heos-controller/.env
+# ProtectHome=read-only + ReadWritePaths= below needs the data directory to
+# already exist, or systemd fails the unit at mount-namespace setup with a
+# bare "No such file or directory". On a freshly-flashed Pi nothing has
+# created it yet (it appears on the first token write / successful play), so
+# make it ourselves before the app starts.
+#
+# The `+` prefix is load-bearing: it runs this command with full privileges
+# and OUTSIDE the sandbox, which is the only way to create a directory under
+# a /home that ProtectHome has already mounted read-only. Since it runs as
+# root, hand ownership to pi explicitly — otherwise the app can't write the
+# Spotify tokens it's meant to store there. 0700 matches persist.js.
+ExecStartPre=+/usr/bin/install -d -o pi -g pi -m 0700 /home/pi/.heos-controller
 ExecStart=/usr/bin/node server/index.js
 Restart=on-failure
 RestartSec=5
-# Throttle: after 5 failures in 5 minutes, hold the unit `failed` so a tight
-# crash loop doesn't pin the CPU or fill journald on the SD card.
-StartLimitBurst=5
-StartLimitIntervalSec=300
 StandardOutput=journal
 StandardError=journal
 # Defense-in-depth memory cap. Steady-state working set is ~50MB; 512M leaves
@@ -43,7 +56,9 @@ MemoryMax=512M
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/home/pi/.heos-controller
+# Leading `-` so a missing path is non-fatal — belt-and-braces alongside the
+# ExecStartPre mkdir above.
+ReadWritePaths=-/home/pi/.heos-controller
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes

@@ -78,6 +78,29 @@ const DEVICE_CACHE_FILE = 'spotify-devices.json';
 // allowed (no spotify:user:..., no spotify:local:..., no playlists with
 // embedded user paths). Keeps /api/play from forwarding garbage upstream.
 const SPOTIFY_URI_RE = /^spotify:(track|album|playlist|artist|episode|show):[A-Za-z0-9]+$/;
+// Spotify's way of saying "I don't know this device_id." Only meaningful on a
+// transferPlayback failure — that's Spotify rejecting the id itself, which is
+// the one signal that a cached entry is genuinely dead and worth pruning.
+const DEVICE_UNKNOWN_RE = /not found|NO_ACTIVE_DEVICE|Device not found/i;
+// The same surface errors from PUT /me/player/play mean something different:
+// the transfer was accepted, the daemon just hasn't finished coming up. Those
+// are retriable, NOT a reason to throw away the cached id.
+const DEVICE_WAKING_RE = /not found|NO_ACTIVE_DEVICE|Device not found|Restriction violated/i;
+// Backoff ladder for the post-wake play. First entry is 0 (immediate attempt).
+const PLAY_WAKE_RETRY_DELAYS_MS = [0, 800, 2000];
+// How long a pid must stay absent from state.players before refreshDeviceCache
+// drops its cached Spotify device id. 30 min is far past any nap or mesh
+// hiccup (player-cache.js smooths up to 30s) but still collects entries for
+// speakers that were genuinely renamed or retired. See refreshDeviceCache.
+const DEVICE_CACHE_PRUNE_AFTER_MS = 30 * 60 * 1000;
+// pid → first poll at which it went missing. Module scope: refreshDeviceCache
+// is called on a timer from the bootstrap, so there's one logical poller per
+// process. Cleared as soon as the pid reappears.
+const deviceCacheAbsentSince = new Map();
+
+// Test seam: drop the absence bookkeeping so one test's partial player list
+// can't leak a pending prune into the next.
+export function _resetDeviceCacheAbsence() { deviceCacheAbsentSince.clear(); }
 
 export function createApp({ heos, spotify, state, avr = denonAvr, persist = { read: readJson, write: writeJson } }) {
   // Allow `heos` to be passed as either an instance or a getter, so the bootstrap
@@ -128,7 +151,19 @@ export function createApp({ heos, spotify, state, avr = denonAvr, persist = { re
   let heosReady = false;
   app.locals.setHeosReady = () => { heosReady = true; };
   app.locals.setHeosNotReady = () => { heosReady = false; };
-  const READY_EXEMPT = new Set(['/api/state', '/api/spotify/login', '/api/spotify/callback', '/api/spotify/debug']);
+  // Routes that never call getH(). Spotify-only surfaces stay usable while
+  // HEOS is still connecting — which, if the speakers are powered off, is
+  // forever. Without this the search box and the now-playing bar both answer
+  // 503 "starting up" indefinitely and the app reads as dead.
+  const READY_EXEMPT = new Set([
+    '/api/state',
+    '/api/spotify/login',
+    '/api/spotify/callback',
+    '/api/spotify/debug',
+    '/api/search',
+    '/api/playback/position',
+    '/api/spotify/disconnect',
+  ]);
   app.use('/api', (req, res, next) => {
     // Inside an app.use('/api', ...) middleware, req.path is mount-relative
     // ('/state'), so reconstruct the full path for the exempt check.
@@ -216,15 +251,26 @@ export function createApp({ heos, spotify, state, avr = denonAvr, persist = { re
         // Run inside serializeGroupOp so this iteration is mutually exclusive
         // with any in-flight /api/play or /api/stop-all on the same chain.
         await serializeGroupOp(async () => {
-          const prior = state.activeZones.slice();
           state.setActiveZones(cur.zones);
           try {
             const pids = state.activePids;
             if (pids.length) await getH().applyGroup(pids);
             for (const r of cur.responses) r.json({ ok: true });
           } catch (e) {
-            state.setActiveZones(prior);
-            for (const r of cur.responses) r.status(500).json({ error: e.message });
+            // KEEP the selection. Pre-grouping here is an optimization, not a
+            // precondition: /api/play re-applies the group with force:true
+            // immediately before playback, so a selection whose regroup failed
+            // is still perfectly playable.
+            //
+            // Rolling back (the old behaviour) was actively harmful on a cold
+            // start — a speaker that's still waking makes set_group fail, the
+            // zone toggle snaps back off, and the user can never select a zone
+            // at all, let alone reach the play tap. Report partial success so
+            // the UI can toast without blocking.
+            console.warn('[zones] applyGroup failed, keeping selection:', e.message);
+            for (const r of cur.responses) {
+              r.json({ ok: true, partial: true, warning: e.message });
+            }
           }
         });
         cur = zonesPending;
@@ -340,16 +386,25 @@ export function createApp({ heos, spotify, state, avr = denonAvr, persist = { re
         }
       }
 
-      const noLeaderMessage = () => {
-        const wanted = pids
-          .map((p) => state.players.find((pl) => pl.pid === p)?.name?.trim())
-          .filter(Boolean)
-          .join(', ');
-        const seenStr = seen.length
-          ? ` Spotify currently sees: ${seen.map((d) => (d.name || '').trim()).join(', ')}.`
-          : ' Spotify sees no devices right now.';
-        return `Your zones (${wanted}) aren't visible to Spotify yet, and we don't have a cached ID to wake them. Open Spotify on your phone, pick one of these speakers once, then try again.${seenStr}`;
-      };
+      const wantedNames = () => pids
+        .map((p) => state.players.find((pl) => pl.pid === p)?.name?.trim())
+        .filter(Boolean)
+        .join(', ');
+      const seenSuffix = () => (seen.length
+        ? ` Spotify currently sees: ${seen.map((d) => (d.name || '').trim()).join(', ')}.`
+        : ' Spotify sees no devices right now.');
+
+      const noLeaderMessage = () =>
+        `Your zones (${wantedNames()}) aren't visible to Spotify yet, and we don't have a cached ID to wake them. ` +
+        `Open Spotify on your phone, pick one of these speakers once, then try again.${seenSuffix()}`;
+
+      // Distinct from noLeaderMessage: here we DID have an ID and Spotify
+      // accepted the handoff — the speaker's Connect daemon just never came up
+      // in time. Same remedy, but saying "we have no cached ID" would be a lie
+      // and sends the user looking in the wrong place.
+      const wakeTimedOutMessage = () =>
+        `${wantedNames()} didn't wake up in time. Give it a few seconds and tap play again — ` +
+        `if it keeps happening, open Spotify on your phone and pick the speaker once.${seenSuffix()}`;
 
       if (!leaderPid) {
         // Persist any opportunistic matches we found above so the next tap
@@ -418,10 +473,18 @@ export function createApp({ heos, spotify, state, avr = denonAvr, persist = { re
           // transfer kicks the daemon awake; the second succeeds. Skip the
           // retry on "Device not found" — that's the cache-prune signal that
           // the device id is genuinely stale, not a transient wake-up race.
-          const isStale = /not found|NO_ACTIVE_DEVICE|Device not found/i.test(transferErr.message);
-          if (!isWake || isStale) throw transferErr;
-          await new Promise((r) => setTimeout(r, 1000));
-          await spotify.transferPlayback(attemptDeviceId, isWake);
+          const isStale = DEVICE_UNKNOWN_RE.test(transferErr.message);
+          if (!isWake || isStale) {
+            transferErr.stage = 'transfer';
+            throw transferErr;
+          }
+          try {
+            await new Promise((r) => setTimeout(r, 1000));
+            await spotify.transferPlayback(attemptDeviceId, isWake);
+          } catch (retryErr) {
+            retryErr.stage = 'transfer';
+            throw retryErr;
+          }
         }
         // Pre-emptive volume restore. By this point HEOS has likely reset
         // the leader's volume on the Connect wake (transferPlayback above).
@@ -441,7 +504,32 @@ export function createApp({ heos, spotify, state, avr = denonAvr, persist = { re
             }
           }),
         );
-        await spotify.play(attemptDeviceId, playArgs);
+        // A Connect daemon that just woke from cold needs a beat before
+        // Spotify will accept it as the playback target — PUT /me/player/play
+        // answers 404 NO_ACTIVE_DEVICE (or 403 Restriction violated) in that
+        // window even though the device_id is perfectly good. Retry through a
+        // short ladder rather than failing the tap. Only on the wake path:
+        // on the live path Spotify already lists the device, so the same error
+        // means something genuinely wrong and should surface immediately.
+        //
+        // Worst case adds ~2.8s, well inside the client's 20s /api/play
+        // timeout (web/src/api.js).
+        let lastPlayErr = null;
+        for (const delay of isWake ? PLAY_WAKE_RETRY_DELAYS_MS : [0]) {
+          if (delay) await new Promise((r) => setTimeout(r, delay));
+          try {
+            await spotify.play(attemptDeviceId, playArgs);
+            return;
+          } catch (e) {
+            if (!isWake || !DEVICE_WAKING_RE.test(e.message)) {
+              e.stage = 'play';
+              throw e;
+            }
+            lastPlayErr = e;
+          }
+        }
+        lastPlayErr.stage = 'play';
+        throw lastPlayErr;
       };
 
       try {
@@ -453,8 +541,24 @@ export function createApp({ heos, spotify, state, avr = denonAvr, persist = { re
         // a new id, OR another speaker in the group may be visible and can
         // serve as leader. If we find a live match, retry the whole attempt
         // as the live path so the user's tap succeeds without a second try.
+        // Only a TRANSFER-stage rejection proves the id is dead. A play-stage
+        // failure means Spotify accepted the transfer to this device and the
+        // daemon still wasn't ready after the full retry ladder above — the id
+        // is fine, the speaker is just slow. Pruning on that (the old
+        // behaviour) deleted the only wake path we had, so every later tap
+        // fell through to the "your zones aren't visible to Spotify" 404 with
+        // no way back short of picking the speaker in the Spotify app.
         const stale = via === 'spotify-connect-wake' &&
-          /not found|NO_ACTIVE_DEVICE|Device not found/i.test(playErr.message);
+          playErr.stage === 'transfer' &&
+          DEVICE_UNKNOWN_RE.test(playErr.message);
+        // The other wake failure: transfer landed, but the daemon never came
+        // up within the retry ladder. Nothing to prune — the id is good, the
+        // speaker just didn't make it. Same user-actionable message as the
+        // no-leader case, because the remedy is the same (poke it from the
+        // Spotify app), but the cache survives so the next tap can retry.
+        const wakeNeverCameUp = via === 'spotify-connect-wake' &&
+          playErr.stage === 'play' &&
+          DEVICE_WAKING_RE.test(playErr.message);
         let recovered = false;
         if (stale) {
           const pruned = { ...deviceCache };
@@ -502,10 +606,13 @@ export function createApp({ heos, spotify, state, avr = denonAvr, persist = { re
             console.warn('[heos] rollback applyGroup failed:', rollbackErr.message);
             state.emit('snapshot');
           }
-          // A stale wake with no recovery is the user's "speaker is asleep"
-          // path — surface the same actionable 404 the no-leader branch
-          // returns instead of an opaque 500.
+          // A wake that didn't land is the user's "speaker is asleep" path —
+          // surface the same actionable 404 the no-leader branch returns
+          // instead of an opaque 500.
           if (stale) return res.status(404).json({ error: noLeaderMessage() });
+          if (wakeNeverCameUp) {
+            return res.status(404).json({ error: wakeTimedOutMessage() });
+          }
           if (!rollbackOk) {
             // Distinct code so the client can decide to refetch / show a louder
             // toast, instead of treating it like an ordinary play failure.
@@ -978,15 +1085,41 @@ export async function refreshDeviceCache({
   // Drop entries for pids the controller no longer knows about — the speaker
   // was renamed in HEOS or removed from the network. Without this the cache
   // accumulates dead IDs that we'd otherwise try to wake on cold start.
-  // Skip pruning when state.players is empty (HEOS hadn't hydrated yet) so
-  // we don't blow away a perfectly good cache on startup races.
+  //
+  // But absence from state.players is a WEAK signal: a speaker that naps or
+  // drops off the mesh for longer than player-cache.js's 30s grace window is
+  // removed from state.players, and pruning on the next 60s poll would delete
+  // the cached device id for exactly the speaker that most needs a wake path.
+  // So require *sustained* absence — a pid must be missing continuously for
+  // DEVICE_CACHE_PRUNE_AFTER_MS before we give up on it. Reappearing at any
+  // point clears the clock.
+  //
+  // Skip entirely when state.players is empty (HEOS hadn't hydrated yet) so we
+  // don't blow away a perfectly good cache on startup races.
   if (state.players.length) {
     const known = new Set(state.players.map((p) => String(p.pid)));
+    const now = Date.now();
     for (const pid of Object.keys(cache)) {
-      if (!known.has(String(pid))) {
+      const key = String(pid);
+      if (known.has(key)) {
+        deviceCacheAbsentSince.delete(key);
+        continue;
+      }
+      const since = deviceCacheAbsentSince.get(key);
+      if (since == null) {
+        deviceCacheAbsentSince.set(key, now);
+        continue;
+      }
+      if (now - since >= DEVICE_CACHE_PRUNE_AFTER_MS) {
         delete cache[pid];
+        deviceCacheAbsentSince.delete(key);
         changed = true;
       }
+    }
+    // Forget bookkeeping for pids that are no longer in the cache at all, so
+    // the map can't grow without bound across a long-running process.
+    for (const key of [...deviceCacheAbsentSince.keys()]) {
+      if (!(key in cache)) deviceCacheAbsentSince.delete(key);
     }
   }
   if (!changed) return;

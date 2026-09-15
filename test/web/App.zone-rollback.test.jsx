@@ -67,4 +67,24 @@ describe('zone rollback (F6)', () => {
     const btn = screen.getByRole('button', { name: /Basement/ });
     expect(btn.getAttribute('aria-pressed')).toBe('true');
   });
+
+  // partial:true = server kept the selection but HEOS wouldn't pre-group (a
+  // speaker still waking). /api/play forces the group anyway, so this must NOT
+  // roll back — doing so made zones unselectable on a cold start, which blocked
+  // playing anything at all. Toast, not banner, and the toggle stands.
+  it('keeps the toggle and toasts (no banner) when setActive reports partial success', async () => {
+    api.setActive.mockResolvedValueOnce({ ok: true, partial: true, warning: 'syserrno=-9' });
+    const user = userEvent.setup();
+    renderApp(App);
+    await waitFor(() => expect(screen.getByText('Basement')).toBeInTheDocument());
+
+    await user.click(screen.getByRole('button', { name: /Basement/ }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/still waking/i)).toBeInTheDocument();
+    });
+    expect(screen.getByRole('button', { name: /Basement/ }).getAttribute('aria-pressed')).toBe('true');
+    // The raw HEOS text stays out of the user's face.
+    expect(screen.queryByText(/syserrno/i)).toBeNull();
+  });
 });
