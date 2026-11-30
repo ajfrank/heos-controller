@@ -9,6 +9,7 @@ import SearchResults from './components/SearchResults.jsx';
 import Backdrop from './components/Backdrop.jsx';
 import Banner from './components/Banner.jsx';
 import QuickPicks from './components/QuickPicks.jsx';
+import { loadPins, PINS_CHANGED_EVENT } from './pins.js';
 
 const SOURCE_KEY = 'heos.source';
 // Wrapped because localStorage throws in Safari Private Mode (pre-iOS17),
@@ -92,10 +93,15 @@ export default function App() {
     return () => window.removeEventListener(SPOTIFY_REAUTH_EVENT, onReauth);
   }, []);
 
+  // Request sequence for zone selection. A rollback must only fire for the
+  // LATEST request: if tap A fails after tap B was sent (and possibly applied),
+  // restoring A's "prior" would wipe B's selection.
+  const zonesSeq = useRef(0);
   async function setActiveZones(zones) {
     // Capture prior selection so we can roll back the optimistic toggle when
     // the server rejects it outright (unknown zone, request failed).
     const prior = snap.activeZones;
+    const seq = ++zonesSeq.current;
     setSnap((cur) => ({ ...cur, activeZones: zones }));
     try {
       const r = await api.setActive(zones);
@@ -107,7 +113,7 @@ export default function App() {
       // playing anything at all.
       if (r?.partial) showToast('Speakers still waking — try playing anyway');
     } catch (e) {
-      setSnap((cur) => ({ ...cur, activeZones: prior }));
+      if (seq === zonesSeq.current) setSnap((cur) => ({ ...cur, activeZones: prior }));
       // Raw "HEOS X timed out" is technical and unactionable. Translate to
       // something the wife can do something with (try again).
       const msg = /timed out/i.test(e.message)
@@ -185,15 +191,10 @@ export default function App() {
           deadline: Date.now() + 10_000,
         };
       }
-      // Burst-poll like control('next'): immediate fetch + 1.2s + 2.5s catch
-      // Spotify's "I started playing the new track" report (typical ~500ms,
-      // worst-case ~2s with cold Connect daemon) without waiting the full
-      // 5s natural cadence.
-      setPlayBumpToken((x) => x + 1);
-      burstTimers.current.push(
-        setTimeout(() => setPlayBumpToken((x) => x + 1), 1200),
-        setTimeout(() => setPlayBumpToken((x) => x + 1), 2500),
-      );
+      // Burst-poll to catch Spotify's "I started playing the new track"
+      // report (typical ~500ms, worst-case ~2s with cold Connect daemon)
+      // without waiting the full 5s natural cadence.
+      burstPoll();
     } catch (e) {
       clearTimeout(wakeHint);
       setPickedOptimistic(null); // play failed — drop the overlay
@@ -220,6 +221,18 @@ export default function App() {
   // Track burst-poll setTimeout ids so the cleanup effect can cancel them
   // if the component unmounts within 2.5s of a skip (HMR, page reload, etc).
   const burstTimers = useRef([]);
+  // Re-poll now, at 1.2s and at 2.5s. HEOS → Connect daemon → Spotify takes
+  // ~500-1500ms to reflect a play/skip, so an immediate poll alone often
+  // catches the OLD track. A new burst replaces any pending one, so the
+  // timer list never grows past two entries.
+  function burstPoll() {
+    for (const id of burstTimers.current) clearTimeout(id);
+    setPlayBumpToken((x) => x + 1);
+    burstTimers.current = [
+      setTimeout(() => setPlayBumpToken((x) => x + 1), 1200),
+      setTimeout(() => setPlayBumpToken((x) => x + 1), 2500),
+    ];
+  }
   // Throttle Next/Previous to 300ms minimum spacing. Spotify rate-limits
   // skip operations after several rapid skips (~30s cool-down, surfaced as
   // HEOS eid=17 → "Skipping too fast" toast). Mashing the button used to
@@ -228,7 +241,7 @@ export default function App() {
   // is dropped, with the natural button press feedback as the visual cue.
   const lastSkipAt = useRef(0);
 
-  async function control(action) {
+  async function control(action, value) {
     if (action === 'next' || action === 'previous') {
       const now = Date.now();
       if (now - lastSkipAt.current < 300) return;
@@ -271,20 +284,13 @@ export default function App() {
       }
     }
     try {
-      await api.control(action);
-      if (action === 'play' || action === 'pause') {
+      // value carries the target state for shuffle (bool) / repeat (mode).
+      await api.control(action, value);
+      if (action === 'next' || action === 'previous') {
+        burstPoll();
+      } else {
         // ~500ms (network + Spotify API) for the override to resolve.
         setPlayBumpToken((x) => x + 1);
-      } else if (action === 'next' || action === 'previous') {
-        // HEOS → speaker's Spotify Connect daemon → Spotify takes ~500-1500ms
-        // to propagate a skip. An immediate poll alone often catches the OLD
-        // track. Burst three: now (fast cases), 1.2s (typical), 2.5s (slow
-        // path safety net before falling back to the natural 5s cadence).
-        setPlayBumpToken((x) => x + 1);
-        burstTimers.current.push(
-          setTimeout(() => setPlayBumpToken((x) => x + 1), 1200),
-          setTimeout(() => setPlayBumpToken((x) => x + 1), 2500),
-        );
       }
     } catch (e) {
       // On failure, drop any optimistic override so the next poll shows truth.
@@ -293,34 +299,48 @@ export default function App() {
     }
   }
 
-  async function setZoneVolume(zoneName, level) {
-    // Optimistic per-pid rollback: snapshot the prior levels for every speaker
-    // in the zone so a failed setVolume doesn't strand the slider at the
-    // optimistic value until a WS volume_changed event happens to drift it back.
-    const zone = snap.zones.find((z) => z.name === zoneName);
-    if (!zone) return;
-    const prior = {};
-    for (const pid of zone.pids) prior[pid] = snap.volumes[pid];
+  // Write `levelFor(pid)` into the local volume map for every speaker in a zone.
+  function setZoneVolumesLocal(zone, levelFor) {
     setSnap((cur) => {
       const next = { ...cur.volumes };
-      for (const pid of zone.pids) next[pid] = level;
+      for (const pid of zone.pids) next[pid] = levelFor(pid);
       return { ...cur, volumes: next };
     });
-    try { await api.setVolume(zoneName, level); }
-    catch (e) {
-      setSnap((cur) => {
-        const next = { ...cur.volumes };
-        for (const pid of zone.pids) next[pid] = prior[pid];
-        return { ...cur, volumes: next };
-      });
+  }
+
+  // Per-zone request sequence + the levels from before the current burst of
+  // changes started. Rollback only fires for the zone's LATEST request (an
+  // earlier tick timing out after a later one succeeded must not undo it),
+  // and restores the pre-drag levels rather than the previous tick's
+  // optimistic value.
+  const zoneVolSeq = useRef(new Map());   // name → latest request seq
+  const zoneVolBase = useRef(new Map());  // name → { pid: level } before the burst
+  async function setZoneVolume(zoneName, level) {
+    const zone = snap.zones.find((z) => z.name === zoneName);
+    if (!zone) return;
+    if (!zoneVolBase.current.has(zoneName)) {
+      const base = {};
+      for (const pid of zone.pids) base[pid] = snap.volumes[pid];
+      zoneVolBase.current.set(zoneName, base);
+    }
+    const seq = (zoneVolSeq.current.get(zoneName) || 0) + 1;
+    zoneVolSeq.current.set(zoneName, seq);
+    setZoneVolumesLocal(zone, () => level);
+    try {
+      await api.setVolume(zoneName, level);
+      if (zoneVolSeq.current.get(zoneName) === seq) zoneVolBase.current.delete(zoneName);
+    } catch (e) {
+      if (zoneVolSeq.current.get(zoneName) !== seq) return;
+      const base = zoneVolBase.current.get(zoneName) || {};
+      zoneVolBase.current.delete(zoneName);
+      setZoneVolumesLocal(zone, (pid) => base[pid]);
       showToast(e.message, 'error');
     }
   }
 
-  // Per-zone slider debounce: same justification as the master volume above.
-  // ZoneGrid's onChange fires ~30/s and the server fans each call out to every
-  // pid in the zone, so a 4-speaker zone drag was 120 HEOS commands/s without
-  // this. The optimistic state still moves immediately on every tick (so the
+  // Per-zone slider debounce. ZoneGrid's onChange fires ~30/s and the server
+  // fans each call out to every pid in the zone, so a 4-speaker zone drag was
+  // 120 HEOS commands/s without this. The optimistic state still moves immediately on every tick (so the
   // slider thumb tracks the finger); only the network call coalesces.
   // onChangeEnd from HeroUI Slider flushes the trailing edge on finger-up.
   const zonePending = useRef(new Map());      // name → latest level
@@ -343,11 +363,12 @@ export default function App() {
     // optimistic update + run the network request.
     const zone = snap.zones.find((z) => z.name === zoneName);
     if (zone) {
-      setSnap((cur) => {
-        const next = { ...cur.volumes };
-        for (const pid of zone.pids) next[pid] = level;
-        return { ...cur, volumes: next };
-      });
+      if (!zoneVolBase.current.has(zoneName)) {
+        const base = {};
+        for (const pid of zone.pids) base[pid] = snap.volumes[pid];
+        zoneVolBase.current.set(zoneName, base);
+      }
+      setZoneVolumesLocal(zone, () => level);
     }
     zonePending.current.set(zoneName, level);
     const existing = zoneFanoutTimers.current.get(zoneName);
@@ -357,15 +378,11 @@ export default function App() {
       setTimeout(() => flushZoneFanout(zoneName), ZONE_DEBOUNCE_MS),
     );
   }
-  function endZoneVolumeDrag(zoneName) {
-    flushZoneFanout(zoneName);
-  }
 
   // Master volume = average across every active-zone speaker; slider drag
   // overrides locally so an incoming WS volume_changed event can't yank the
   // thumb out of the user's finger.
   const [masterOverride, setMasterOverride] = useState(null);
-  const draggingMaster = useRef(false);
   // Debounce the fan-out: a slider drag fires onChange ~30×/s, and each tick
   // would otherwise dispatch N parallel HEOS set_volume calls (one per active
   // pid). With three zones × four speakers that's 120 commands/s — enough to
@@ -394,7 +411,6 @@ export default function App() {
     for (const name of snap.activeZones) setZoneVolume(name, level);
   }
   function setMasterVolume(level) {
-    draggingMaster.current = true;
     setMasterOverride(level);
     masterPendingLevel.current = level;
     if (masterFanoutTimer.current) clearTimeout(masterFanoutTimer.current);
@@ -404,7 +420,6 @@ export default function App() {
     // Always send the final value immediately — drop-the-finger should be
     // the moment the volume locks in, not 80ms later.
     flushMasterFanout();
-    draggingMaster.current = false;
     setMasterOverride(null);
   }
   useEffect(() => () => {
@@ -430,6 +445,9 @@ export default function App() {
     enabled: snap.spotifyConnected,
     playStateHint: snap.nowPlaying?.state || '',
     bumpToken: playBumpToken,
+    // A successful Spotify call proves the login works again (e.g. after a
+    // reauth from the Pi), so drop the sticky "needs to reconnect" banner.
+    onOk: () => setReauthNeeded(false),
   });
 
   // Mirror the latest Spotify-reported song into a ref so play() can capture
@@ -608,11 +626,16 @@ export default function App() {
   const [seekOverride, setSeekOverride] = useState(null);
   useEffect(() => {
     if (seekOverride == null) return;
-    if (playback?.is_playing && playback.progress_ms != null) {
-      // Cleared once Spotify catches up to the optimistic position. Allow 1s
-      // slack so a slightly-behind sample still clears it.
+    if (playback?.progress_ms != null) {
+      // Cleared once Spotify catches up to the optimistic position. Playing:
+      // any sample at/after the target (1s slack). Paused: the position must
+      // land near the target — a pre-seek paused sample sits far away.
       const elapsed = playback.is_playing ? Date.now() - playback.sampledAt : 0;
-      if ((playback.progress_ms + elapsed) >= seekOverride - 1000) {
+      const pos = playback.progress_ms + elapsed;
+      const caughtUp = playback.is_playing
+        ? pos >= seekOverride - 1000
+        : Math.abs(pos - seekOverride) <= 1500;
+      if (caughtUp) {
         setSeekOverride(null);
         return;
       }
@@ -623,8 +646,12 @@ export default function App() {
 
   async function seekTo(ms) {
     setSeekOverride(ms);
-    try { await api.seek(ms); }
-    catch (e) {
+    try {
+      await api.seek(ms);
+      // Re-poll now so the override resolves in ~500ms instead of holding the
+      // bar frozen at the seek point until the next 5s sample.
+      setPlayBumpToken((x) => x + 1);
+    } catch (e) {
       setSeekOverride(null);
       showToast(e.message, 'error');
     }
@@ -735,7 +762,7 @@ export default function App() {
                 setActiveZones(next);
               }}
               onVolume={setZoneVolumeDebounced}
-              onVolumeEnd={endZoneVolumeDrag}
+              onVolumeEnd={flushZoneFanout}
             />
           </CardBody>
         </Card>
@@ -806,18 +833,17 @@ function usePinsCount() {
   const [n, setN] = useState(() => readPinsCount());
   useEffect(() => {
     const refresh = () => setN(readPinsCount());
-    window.addEventListener('heos:pins-changed', refresh);
+    window.addEventListener(PINS_CHANGED_EVENT, refresh);
     window.addEventListener('storage', refresh);
     return () => {
-      window.removeEventListener('heos:pins-changed', refresh);
+      window.removeEventListener(PINS_CHANGED_EVENT, refresh);
       window.removeEventListener('storage', refresh);
     };
   }, []);
   return n;
 }
 function readPinsCount() {
-  try { return (JSON.parse(localStorage.getItem('heos.quickpicks.pins') || '[]') || []).length; }
-  catch { return 0; }
+  return loadPins().length;
 }
 
 // F3: poll Spotify's /me/player while a track is playing AND the tab is
@@ -828,22 +854,30 @@ function readPinsCount() {
 // plus the wall time when it was taken; NowPlaying interpolates from there.
 const POLL_MS = 5000;
 const POLL_NEAR_END_MIN_MS = 800;
-function usePlaybackProgress({ enabled, playStateHint, bumpToken }) {
+function usePlaybackProgress({ enabled, playStateHint, bumpToken, onOk }) {
   const [sample, setSample] = useState(null); // { progress_ms, duration_ms, is_playing, song, ..., sampledAt }
   // Up-next queue from Spotify, polled alongside playback. Used by the
   // next-tap optimistic overlay so the title flips instantly to queue[0]
   // instead of waiting for Spotify to propagate the skip.
   const [queue, setQueue] = useState([]);
+  const onOkRef = useRef(onOk);
+  onOkRef.current = onOk;
 
   useEffect(() => {
     if (!enabled) return;
     let cancelled = false;
     let timer = null;
+    // Generation counter: stop()/start() bump it, and a fetch that resolves
+    // after its loop was stopped must not reschedule. Without this, hiding the
+    // tab mid-fetch kept polling in the background, and hide+show inside one
+    // fetch left two loops running (double the Spotify calls).
+    let gen = 0;
 
-    async function fetchOnce() {
+    async function fetchOnce(myGen = gen) {
       try {
         const r = await api.playbackPosition();
-        if (cancelled) return;
+        if (cancelled || myGen !== gen) return;
+        onOkRef.current?.();
         const pb = r.playback;
         setSample(pb ? { ...pb, sampledAt: Date.now() } : null);
         setQueue(Array.isArray(r.queue) ? r.queue : []);
@@ -862,19 +896,20 @@ function usePlaybackProgress({ enabled, playStateHint, bumpToken }) {
           // this the loop would die forever and the bottom card would freeze.
           next = POLL_MS * 2;
         }
-        timer = setTimeout(fetchOnce, next);
+        timer = setTimeout(() => fetchOnce(myGen), next);
       } catch {
         // Errors are silent — the bar just stops advancing. Surfacing a toast
         // every 5s would be far worse UX than no bar.
-        if (!cancelled) timer = setTimeout(fetchOnce, POLL_MS * 2);
+        if (!cancelled && myGen === gen) timer = setTimeout(() => fetchOnce(myGen), POLL_MS * 2);
       }
     }
 
     function start() {
-      clearTimeout(timer);
-      fetchOnce();
+      stop();
+      fetchOnce(gen);
     }
     function stop() {
+      gen += 1;
       clearTimeout(timer);
       timer = null;
     }

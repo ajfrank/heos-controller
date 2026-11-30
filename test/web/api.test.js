@@ -246,3 +246,36 @@ describe('connectWS reconnect backoff + single-flight', () => {
     expect(sockets).toHaveLength(3);
   });
 });
+
+// Regression (audit #12): a caller-supplied signal used to REPLACE the
+// timeout controller, so a search during a WiFi blip hung forever.
+describe('jsonFetch timeout with a caller signal', () => {
+  it('still times out when the caller passes its own AbortSignal', async () => {
+    vi.useFakeTimers();
+    try {
+      fetchMock.mockImplementation((_url, init) => new Promise((_, reject) => {
+        init.signal.addEventListener('abort', () => {
+          reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        });
+      }));
+      const p = api.search('q', { signal: new AbortController().signal });
+      const assertion = expect(p).rejects.toThrow(/timed out/);
+      await vi.advanceTimersByTimeAsync(10_001);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('aborts the request when the caller aborts', async () => {
+    let seenSignal;
+    fetchMock.mockImplementation((_url, init) => {
+      seenSignal = init.signal;
+      return new Promise(() => {});
+    });
+    const ctrl = new AbortController();
+    api.search('q', { signal: ctrl.signal });
+    ctrl.abort();
+    expect(seenSignal.aborted).toBe(true);
+  });
+});

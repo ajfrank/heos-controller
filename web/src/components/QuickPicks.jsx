@@ -2,43 +2,21 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Image } from '@heroui/react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { api } from '../api.js';
+import { loadPins, savePins, pinItem, PINS_CHANGED_EVENT } from '../pins.js';
 
-// Pinned items live in localStorage (per-tablet, no sync); recents come from the
-// server snapshot (so any tablet sees the same history). Both render as 80×80
-// art tiles in a horizontal scroller — touch-first, no chrome.
-const PINS_KEY = 'heos.quickpicks.pins';
-const PIN_CAP = 8;
-
-function loadPins() {
-  try {
-    const v = JSON.parse(localStorage.getItem(PINS_KEY) || '[]');
-    return Array.isArray(v) ? v : [];
-  } catch { return []; }
-}
-function savePins(pins) {
-  try { localStorage.setItem(PINS_KEY, JSON.stringify(pins)); } catch {}
-}
-
-// Allow other components (SearchResults' long-press) to add pins without
-// prop-drilling. Custom event keeps this leaf component dependency-free.
-export function pinItem(item) {
-  if (!item?.uri) return;
-  const cur = loadPins().filter((p) => p.uri !== item.uri);
-  const next = [item, ...cur].slice(0, PIN_CAP);
-  savePins(next);
-  window.dispatchEvent(new CustomEvent('heos:pins-changed'));
-}
-
+// Pinned items live in localStorage (per-tablet, no sync, see ../pins.js);
+// recents come from the server snapshot (so any tablet sees the same history).
+// Both render as 80×80 art tiles in a horizontal scroller — touch-first, no chrome.
 export default function QuickPicks({ recents = [], frequent = [], onPlay }) {
   const [pins, setPins] = useState(loadPins);
   const [editing, setEditing] = useState(false);
 
   useEffect(() => {
     const onChange = () => setPins(loadPins());
-    window.addEventListener('heos:pins-changed', onChange);
+    window.addEventListener(PINS_CHANGED_EVENT, onChange);
     window.addEventListener('storage', onChange);
     return () => {
-      window.removeEventListener('heos:pins-changed', onChange);
+      window.removeEventListener(PINS_CHANGED_EVENT, onChange);
       window.removeEventListener('storage', onChange);
     };
   }, []);
@@ -52,7 +30,7 @@ export default function QuickPicks({ recents = [], frequent = [], onPlay }) {
     // that wrote the change, so without this dispatch the section can linger
     // with stale visibility (empty row, or hidden when items are removed
     // and the count drops to 0) until the next reload.
-    window.dispatchEvent(new CustomEvent('heos:pins-changed'));
+    window.dispatchEvent(new CustomEvent(PINS_CHANGED_EVENT));
   }
 
   function removeRecent(uri) {

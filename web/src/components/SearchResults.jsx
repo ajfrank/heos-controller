@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Card, Chip, Image, Spinner } from '@heroui/react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { api } from '../api.js';
-import { pinItem } from './QuickPicks.jsx';
+import { pinItem } from '../pins.js';
 
 const BADGE_COLOR = { Track: 'default', Playlist: 'success', Album: 'secondary' };
 
@@ -27,8 +27,13 @@ export default function SearchResults({ onPlay, onError }) {
   const inflight = useRef(null);
   useEffect(() => {
     if (!q.trim()) {
+      // Clearing mid-search aborts the request, and the aborted request's
+      // finally deliberately skips setBusy(false) — so reset it here or the
+      // spinner sits under an empty box.
+      clearTimeout(debounce.current);
       inflight.current?.abort();
       setResults(null);
+      setBusy(false);
       return;
     }
     clearTimeout(debounce.current);

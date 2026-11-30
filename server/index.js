@@ -26,7 +26,7 @@ const PORT = Number(process.env.PORT || 8080);
 let heosClient = null;
 const app = createApp({ heos: () => heosClient, spotify, state });
 const server = http.createServer(app);
-attachWebSocket(server, { state, spotify });
+const ws = attachWebSocket(server, { state, spotify });
 
 // Background poll that keeps the pid → Spotify device_id cache warm. The wake
 // path in /api/play needs at least one cached ID per zone; without proactive
@@ -56,19 +56,24 @@ function startDeviceCachePoll() {
 // reconnects unattended once the speakers are reachable.
 let heosInitAttempt = 0;
 let heosEventsWired = false;
+let resyncHeos = null;
 async function initHeos() {
   heosInitAttempt += 1;
   heosClient = await getHeos();
-  await initHeosState({ heos: heosClient, state });
+  ({ resync: resyncHeos } = await initHeosState({ heos: heosClient, state }));
   app.locals.setHeosReady();
   // Track connection lifecycle so /api/play returns a friendly 503 instead of
   // a raw "HEOS not connected" during the 5s reconnect window after a socket
-  // drop. HeosClient re-subscribes to change events on its own; we just need
-  // to flip the readiness flag in sync. Wired once — the singleton client
-  // outlives initHeos and re-runs of initHeos would stack listeners.
+  // drop. HeosClient re-subscribes to change events on its own; on reconnect
+  // we also re-pull players/volumes/now-playing, since events that fired
+  // while disconnected are lost. Wired once — the singleton client outlives
+  // initHeos and re-runs of initHeos would stack listeners.
   if (!heosEventsWired) {
     heosClient.on('disconnected', () => app.locals.setHeosNotReady?.());
-    heosClient.on('connected', () => app.locals.setHeosReady());
+    heosClient.on('connected', () => {
+      app.locals.setHeosReady();
+      resyncHeos?.().catch((e) => console.warn('[heos] post-reconnect resync failed:', e.message));
+    });
     heosEventsWired = true;
   }
   startDeviceCachePoll();
@@ -93,9 +98,14 @@ server.listen(PORT, '0.0.0.0', () => {
 
 // Release the port on hot reload (`node --watch`) and on Ctrl-C; without
 // this, the next process EADDRINUSEs because the listener is still alive.
+// server.close() alone waits for every open connection, and upgraded
+// WebSockets (the wall tablet) never finish on their own — so every restart
+// sat out the full 2s fallback. Close them explicitly.
 function shutdown() {
   if (cachePollTimer) clearInterval(cachePollTimer);
+  ws.close();
   server.close(() => process.exit(0));
+  server.closeAllConnections?.();
   setTimeout(() => process.exit(0), 2000).unref();
 }
 process.on('SIGTERM', shutdown);

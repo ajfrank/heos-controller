@@ -40,7 +40,11 @@ export default function NowPlaying({ nowPlaying, onControl, masterVolume, onMast
   const interpolatedMs = useInterpolatedProgress(playback);
   // While the seek override is set, show the seeked position as the source of
   // truth — App.jsx clears it once Spotify reports a poll past the seeked point.
-  const progressMs = seekOverride != null ? seekOverride : interpolatedMs;
+  // Controlled slider: without tracking the in-progress drag, the thumb stays
+  // pinned to the ticking playback position while the finger moves and only
+  // jumps on release.
+  const [dragMs, setDragMs] = useState(null);
+  const progressMs = dragMs ?? (seekOverride != null ? seekOverride : interpolatedMs);
   const durationMs = playback?.duration_ms ?? 0;
   const showBar = hasTrack && durationMs > 0;
 
@@ -135,7 +139,11 @@ export default function NowPlaying({ nowPlaying, onControl, masterVolume, onMast
             maxValue={durationMs}
             step={1000}
             value={Math.min(progressMs, durationMs)}
-            onChangeEnd={(v) => onSeek?.(Array.isArray(v) ? v[0] : v)}
+            onChange={(v) => setDragMs(Array.isArray(v) ? v[0] : v)}
+            onChangeEnd={(v) => {
+              setDragMs(null);
+              onSeek?.(Array.isArray(v) ? v[0] : v);
+            }}
             classNames={progressSliderClasses}
           />
           <div className="flex justify-between text-tiny text-white/50 tabular-nums px-0.5">

@@ -11,8 +11,15 @@ export const SPOTIFY_REAUTH_EVENT = 'heos:spotify-reauth';
 async function jsonFetch(url, init = {}, { timeoutMs = 10_000 } = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  // A caller-supplied signal (search cancellation) is chained into ours rather
+  // than replacing it, so the timeout still applies — otherwise a WiFi blip
+  // mid-search left "Searching…" spinning forever.
+  const callerSignal = init.signal;
+  const forwardAbort = () => ctrl.abort();
+  if (callerSignal?.aborted) ctrl.abort();
+  else callerSignal?.addEventListener('abort', forwardAbort, { once: true });
   try {
-    const res = await fetch(url, { ...init, signal: init.signal || ctrl.signal });
+    const res = await fetch(url, { ...init, signal: ctrl.signal });
     if (!res.ok) {
       const text = await res.text();
       let msg = text;
@@ -30,6 +37,7 @@ async function jsonFetch(url, init = {}, { timeoutMs = 10_000 } = {}) {
     throw e;
   } finally {
     clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', forwardAbort);
   }
 }
 
@@ -124,11 +132,41 @@ export function connectWS(onMessage) {
     };
   }
 
+  // iOS Safari often resumes a backgrounded home-screen app with the socket
+  // still reporting OPEN but dead — no 'close' ever fires because we never
+  // write. After any real time in the background (or a network change),
+  // drop the socket and reconnect; the server's first frame is a fresh
+  // snapshot, so nothing is lost.
+  function reconnectNow() {
+    if (cancelled) return;
+    if (timer) { clearTimeout(timer); timer = null; }
+    attempt = 0;
+    const old = socket;
+    socket = null;
+    if (old) {
+      old.onclose = null;
+      old.onmessage = null;
+      try { old.close(); } catch {}
+    }
+    open();
+  }
+  let hiddenAt = null;
+  function onVisibility() {
+    if (document.visibilityState === 'hidden') { hiddenAt = Date.now(); return; }
+    const wasHidden = hiddenAt != null && Date.now() - hiddenAt > RESUME_RECONNECT_MS;
+    hiddenAt = null;
+    if (wasHidden || !socket || socket.readyState !== WebSocket.OPEN) reconnectNow();
+  }
+  document.addEventListener('visibilitychange', onVisibility);
+  window.addEventListener('online', reconnectNow);
+
   open();
 
   return {
     close() {
       cancelled = true;
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('online', reconnectNow);
       if (timer) { clearTimeout(timer); timer = null; }
       if (socket) {
         try { socket.close(); } catch {}
@@ -137,12 +175,15 @@ export function connectWS(onMessage) {
     },
   };
 }
+const RESUME_RECONNECT_MS = 10_000;
 
 // Keep the wall-tablet's screen awake while the app is foregrounded.
 // Safari requires a user gesture to grant; we re-acquire on visibilitychange.
 let wakeLock = null;
 async function acquireWakeLock() {
-  if (!('wakeLock' in navigator)) return;
+  // Already held: every tap fires pointerdown, and re-requesting would orphan
+  // the previous sentinel without releasing it.
+  if (!('wakeLock' in navigator) || wakeLock) return;
   try {
     wakeLock = await navigator.wakeLock.request('screen');
     wakeLock.addEventListener('release', () => { wakeLock = null; });
