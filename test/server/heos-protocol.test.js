@@ -284,4 +284,76 @@ describe('HeosClient frame parser', () => {
       console.warn = origWarn;
     }
   });
+  // A timed-out entry whose reply NEVER arrives used to swallow the next real
+  // reply, which then timed out and swallowed the one after — every response
+  // slipped by one until the socket dropped. The echoed command name now lets
+  // a different command's reply skip past the dead entry.
+  it('skips a dead cancelled entry when the next reply is for a different command', async () => {
+    const { client, sock } = await connectedClient();
+    const p1 = client.send('player/get_now_playing_media', { pid: 1111 });
+    const p1Reject = expect(p1).rejects.toThrow(/timed out/);
+    await vi.advanceTimersByTimeAsync(8001);
+    await p1Reject;
+
+    const p2 = client.send('player/get_volume', { pid: 2222 });
+    sock.feed('{"heos":{"command":"player/get_volume","result":"success","message":"pid=2222&level=20"}}\r\n');
+    const r2 = await p2;
+    expect(r2.heos.message).toMatch(/pid=2222/);
+    expect(client.pending).toHaveLength(0);
+  });
+
+  it('ignores interim "command under process" frames', async () => {
+    const { client, sock } = await connectedClient();
+    const p = client.send('player/get_players');
+    sock.feed('{"heos":{"command":"player/get_players","result":"success","message":"command under process"}}\r\n');
+    sock.feed(FRAME.getPlayers);
+    const r = await p;
+    expect(r.payload).toHaveLength(3);
+  });
+
+  it('never drops complete frames that share a >64KB read with a partial tail', async () => {
+    const { client, sock } = await connectedClient();
+    const p = client.send('player/get_players');
+    sock.feed(FRAME.getPlayers + 'x'.repeat(70_000));
+    const r = await p;
+    expect(r.payload).toHaveLength(3);
+  });
+
+  it('resets the socket after repeated consecutive command timeouts', async () => {
+    const { client, sock } = await connectedClient();
+    const origWarn = console.warn;
+    console.warn = vi.fn();
+    try {
+      const sends = [1, 2, 3].map((n) =>
+        expect(client.send('player/get_volume', { pid: n })).rejects.toThrow(/timed out/));
+      await vi.advanceTimersByTimeAsync(8001);
+      await Promise.all(sends);
+      expect(sock.destroyed).toBe(true);
+    } finally {
+      console.warn = origWarn;
+    }
+  });
+
+  it('clears per-command timers once the response arrives', async () => {
+    const { client, sock } = await connectedClient();
+    const p = client.send('player/get_players');
+    sock.feed(FRAME.getPlayers);
+    await p;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  // A replaced socket's late 'close' must not null out or drain its successor.
+  it('ignores close events from a socket it has already replaced', async () => {
+    const { client, sock: sock1 } = await connectedClient();
+    const p2 = client._open();
+    const sock2 = netModule.__sockets[1];
+    await flush();
+    await p2;
+    expect(sock1.destroyed).toBe(true);
+    const inflight = client.send('player/get_players');
+    sock1.emit('close');
+    expect(client.socket).toBe(sock2);
+    sock2.feed(FRAME.getPlayers);
+    await expect(inflight).resolves.toBeTruthy();
+  });
 });

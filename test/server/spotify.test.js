@@ -24,12 +24,18 @@ vi.mock('node:fs', () => {
   };
   const mkdirSync = () => {};
   const chmodSync = (p, mode) => { chmodCalls.push([p, mode]); fakeModes[p] = mode; };
+  const renameSync = (from, to) => {
+    fakeFiles[to] = fakeFiles[from];
+    delete fakeFiles[from];
+    if (from in fakeModes) { fakeModes[to] = fakeModes[from]; delete fakeModes[from]; }
+  };
   return {
-    default: { readFileSync, writeFileSync, mkdirSync, chmodSync },
+    default: { readFileSync, writeFileSync, mkdirSync, chmodSync, renameSync },
     readFileSync,
     writeFileSync,
     mkdirSync,
     chmodSync,
+    renameSync,
   };
 });
 
@@ -119,14 +125,16 @@ describe('exchangeCode', () => {
 
   // C1: refresh tokens are bearer credentials; the file must be 0o600 so other
   // users on a shared host can't lift them.
-  it('writes the token file with mode 0o600 and chmods if it pre-existed', async () => {
+  it('writes the token file with mode 0o600 via an atomic temp-file rename', async () => {
     fetchMock.route('POST', 'accounts.spotify.com/api/token', () => ({
       access_token: 'AT', refresh_token: 'RT', expires_in: 3600,
     }));
     await spotify.exchangeCode('thecode');
     const tokenPath = `${process.env.HOME}/.heos-controller/spotify-tokens.json`;
     expect(fakeModes[tokenPath]).toBe(0o600);
-    expect(chmodCalls.some(([p, m]) => p === tokenPath && m === 0o600)).toBe(true);
+    expect(chmodCalls.some(([p, m]) => p === `${tokenPath}.tmp` && m === 0o600)).toBe(true);
+    expect(fakeFiles[`${tokenPath}.tmp`]).toBeUndefined();
+    expect(JSON.parse(fakeFiles[tokenPath]).refresh_token).toBe('RT');
   });
 });
 
@@ -170,28 +178,6 @@ describe('getDevices', () => {
     seedTokens();
     fetchMock.route('GET', '/v1/me/player/devices', { status: 404, body: '{"error":{"status":404,"message":"Service not found"}}' });
     await expect(spotify.getDevices()).rejects.toThrow(/No Spotify Connect devices registered/);
-  });
-});
-
-describe('findDeviceForPlayer', () => {
-  it('matches case-insensitively and trims whitespace', async () => {
-    seedTokens();
-    fetchMock.route('GET', '/v1/me/player/devices', devicesFixture);
-    const d = await spotify.findDeviceForPlayer('  living room  ');
-    expect(d.id).toBe('dev-living');
-  });
-
-  it('falls back to substring match', async () => {
-    seedTokens();
-    fetchMock.route('GET', '/v1/me/player/devices', devicesFixture);
-    const d = await spotify.findDeviceForPlayer('Echo');
-    expect(d.id).toBe('dev-echo');
-  });
-
-  it('returns null when nothing matches', async () => {
-    seedTokens();
-    fetchMock.route('GET', '/v1/me/player/devices', devicesFixture);
-    expect(await spotify.findDeviceForPlayer('Bedroom')).toBeNull();
   });
 });
 
@@ -300,14 +286,54 @@ describe('api() retry / reauth / error translation', () => {
     expect(n).toBe(1);
   });
 
-  it('throws SPOTIFY_REAUTH_REQUIRED on 401 (does NOT retry)', async () => {
+  // A Pi without an RTC can boot with its clock behind, so a token that's
+  // really expired looks valid locally. One forced refresh + retry recovers
+  // without bothering the user.
+  it('on 401: force-refreshes once and retries with the new token', async () => {
+    seedTokens({ access_token: 'old' });
+    fetchMock.route('POST', 'accounts.spotify.com/api/token', () => ({
+      access_token: 'new', refresh_token: 'r2', expires_in: 3600,
+    }));
+    const auths = [];
+    fetchMock.route('GET', '/v1/me/player/devices', (_url, init) => {
+      auths.push(init.headers.Authorization);
+      return auths.length === 1
+        ? { status: 401, body: 'unauthorized' }
+        : { status: 200, body: '{"devices":[]}' };
+    });
+    await expect(spotify.getDevices()).resolves.toEqual([]);
+    expect(auths).toEqual(['Bearer old', 'Bearer new']);
+  });
+
+  it('throws SPOTIFY_REAUTH_REQUIRED when the token is still rejected after a refresh', async () => {
     seedTokens();
+    fetchMock.route('POST', 'accounts.spotify.com/api/token', () => ({
+      access_token: 'new', refresh_token: 'r2', expires_in: 3600,
+    }));
     let n = 0;
     fetchMock.route('GET', '/v1/me/player/devices', () => {
       n++; return { status: 401, body: 'unauthorized' };
     });
     await expect(spotify.getDevices()).rejects.toThrow(/SPOTIFY_REAUTH_REQUIRED/);
-    expect(n).toBe(1);
+    expect(n).toBe(2);
+  });
+
+  it('throws SPOTIFY_REAUTH_REQUIRED on 401 when the refresh token is revoked', async () => {
+    seedTokens();
+    fetchMock.route('POST', 'accounts.spotify.com/api/token', { status: 400, body: '{"error":"invalid_grant"}' });
+    fetchMock.route('GET', '/v1/me/player/devices', { status: 401, body: 'unauthorized' });
+    await expect(spotify.getDevices()).rejects.toThrow(/SPOTIFY_REAUTH_REQUIRED/);
+  });
+
+  it('passes a timeout signal to the token endpoint', async () => {
+    seedTokens({ expires_at: Date.now() - 1000 });
+    fetchMock.route('POST', 'accounts.spotify.com/api/token', () => ({
+      access_token: 'new', refresh_token: 'r2', expires_in: 3600,
+    }));
+    fetchMock.route('GET', '/v1/me/player/devices', { status: 200, body: '{"devices":[]}' });
+    await spotify.getDevices();
+    const tokenCall = fetchMock.calls().find((c) => c[0].includes('accounts.spotify.com'));
+    expect(tokenCall[1].signal).toBeDefined();
   });
 
   it('translates persistent network failure into "network blip" after one retry', async () => {

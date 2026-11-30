@@ -1,5 +1,5 @@
 // Spotify Web API client.
-// Auth: Authorization Code flow (server-side; client secret stays on the Mac).
+// Auth: Authorization Code flow (server-side; client secret stays on the server, never the browser).
 // Tokens persisted to ~/.heos-controller/spotify-tokens.json.
 // Playback: Spotify Connect — HEOS speakers register themselves as Connect devices,
 // so we just transfer playback to one and HEOS handles the audio.
@@ -19,6 +19,11 @@ const SCOPES = [
   'user-library-read',
 ].join(' ');
 
+// Every Spotify request (API and token endpoint) is capped at 10s. Node's fetch
+// otherwise waits up to 300s for headers, and a hung token refresh would stall
+// every caller sharing it.
+const SPOTIFY_TIMEOUT_MS = 10_000;
+
 let cached = null; // { access_token, refresh_token, expires_at }
 
 function loadTokens() {
@@ -32,13 +37,20 @@ function loadTokens() {
 }
 
 function saveTokens(tokens) {
-  fs.mkdirSync(TOKEN_DIR, { recursive: true });
-  // Refresh tokens are bearer credentials; lock the file to the current user.
-  fs.writeFileSync(TOKEN_FILE, JSON.stringify(tokens, null, 2), { mode: 0o600 });
-  // If the file pre-existed with looser perms, tighten them.
-  try { fs.chmodSync(TOKEN_FILE, 0o600); }
-  catch (e) { console.warn('[spotify] token chmod failed:', e.message); }
+  // Memory first: Spotify may have just rotated the refresh token, and losing
+  // it to a failed disk write (full SD card) would force a re-auth on the next
+  // refresh. The in-memory copy keeps the process working until restart.
   cached = tokens;
+  fs.mkdirSync(TOKEN_DIR, { recursive: true });
+  // Write-then-rename so a power cut mid-write can't leave a truncated file
+  // (which loadTokens would read as "not connected" → OAuth via SSH tunnel).
+  // Refresh tokens are bearer credentials; create the file owner-only.
+  const tmp = `${TOKEN_FILE}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(tokens, null, 2), { mode: 0o600 });
+  // writeFileSync's mode only applies on create; tighten a leftover tmp too.
+  try { fs.chmodSync(tmp, 0o600); }
+  catch (e) { console.warn('[spotify] token chmod failed:', e.message); }
+  fs.renameSync(tmp, TOKEN_FILE);
 }
 
 /** @returns {boolean} true when persisted Spotify tokens exist. */
@@ -84,6 +96,7 @@ export async function exchangeCode(code) {
       'Content-Type': 'application/x-www-form-urlencoded',
     },
     body,
+    signal: AbortSignal.timeout(SPOTIFY_TIMEOUT_MS),
   });
   if (!res.ok) throw new Error(`Spotify token exchange failed: ${res.status} ${await res.text()}`);
   const t = await res.json();
@@ -153,6 +166,7 @@ async function refresh() {
           'Content-Type': 'application/x-www-form-urlencoded',
         },
         body,
+        signal: AbortSignal.timeout(SPOTIFY_TIMEOUT_MS),
       });
     } catch (netErr) {
       // DNS / ECONNRESET / TCP timeout — pure network-layer failure. Caller
@@ -204,10 +218,10 @@ export function _resetRefreshBackoff() {
 // so the UI can surface the reconnect banner without parsing error text.
 export const REAUTH_SENTINEL = 'SPOTIFY_REAUTH_REQUIRED';
 
-async function accessToken() {
+async function accessToken({ force = false } = {}) {
   let tokens = loadTokens();
   if (!tokens) throw new Error('Spotify not connected — visit /api/spotify/login');
-  if (Date.now() >= tokens.expires_at) {
+  if (force || Date.now() >= tokens.expires_at) {
     try { await refresh(); }
     catch (e) {
       // Unrecoverable refresh failures need user reauth — surface the sentinel
@@ -222,9 +236,8 @@ async function accessToken() {
   return tokens.access_token;
 }
 
-export const _accessTokenForDebug = accessToken;
+export const _accessTokenForDebug = () => accessToken();
 
-const SPOTIFY_TIMEOUT_MS = 10_000;
 const SPOTIFY_RETRY_DELAY_MS = 500;
 // Cap concurrent fetches to Spotify so a burst of taps (e.g. rapid zone
 // toggles + plays) can't fan out enough requests to trip the per-user rate
@@ -253,6 +266,9 @@ function releaseSlot() {
 // need to discriminate by method. Cap at 1 retry: more would risk piling on
 // during a real Spotify outage.
 async function api(pathAndQuery, init = {}) {
+  // Resolve (and if needed refresh) the token BEFORE taking a slot, so callers
+  // waiting on a slow refresh don't hold all the slots and starve everyone.
+  await accessToken();
   await acquireSlot();
   try {
     return await apiInner(pathAndQuery, init);
@@ -287,10 +303,16 @@ async function apiInner(pathAndQuery, init = {}) {
     }
 
     if (res.status === 204) return null;
-    // 401 = access token rejected. Refresh single-flighted upstream, so by
-    // the time we see a 401 here the token is genuinely bad — surface the
-    // reauth sentinel, don't retry.
-    if (res.status === 401) throw new Error(REAUTH_SENTINEL);
+    // 401 = access token rejected. Refresh only happens when the LOCAL clock
+    // says the token expired, and a Pi has no RTC — after a power cut it can
+    // boot hours behind until NTP syncs, so an expired token looks valid.
+    // Force one refresh and retry before telling the user to reconnect. Skip
+    // the refresh if a concurrent caller already replaced the token.
+    if (res.status === 401) {
+      if (attempt > 0) throw new Error(REAUTH_SENTINEL);
+      if (loadTokens()?.access_token === token) await accessToken({ force: true });
+      continue;
+    }
     if (res.ok) {
       const ct = res.headers.get('content-type') || '';
       return ct.includes('application/json') ? res.json() : null;
@@ -338,15 +360,6 @@ export async function getDevices() {
   return r?.devices || [];
 }
 
-/** @param {string} playerName - HEOS player name; trimmed and case-insensitive matched. @returns {Promise<object|null>} */
-export async function findDeviceForPlayer(playerName) {
-  const devices = await getDevices();
-  const target = playerName.trim().toLowerCase();
-  const exact = devices.find((d) => (d.name || '').trim().toLowerCase() === target);
-  if (exact) return exact;
-  return devices.find((d) => (d.name || '').trim().toLowerCase().includes(target)) || null;
-}
-
 /** @param {string} deviceId @param {boolean} play - resume after transfer. */
 export async function transferPlayback(deviceId, play = true) {
   return api('/me/player', {
@@ -367,11 +380,6 @@ export async function play(deviceId, { contextUri, uris, offsetUri } = {}) {
   });
 }
 
-/** @param {string} deviceId */
-export async function pause(deviceId) {
-  return api(`/me/player/pause?device_id=${encodeURIComponent(deviceId)}`, { method: 'PUT' });
-}
-
 // Pause the currently-active Spotify session, whichever device owns it. Used
 // by the "kill session" button when playback is stuck on the wrong speaker
 // (e.g. wife's Echo Dot grabbed the session). Idempotent — when nothing is
@@ -384,16 +392,6 @@ export async function pauseActive() {
     if (/NO_ACTIVE_DEVICE|Player command failed/i.test(e.message)) return null;
     throw e;
   }
-}
-
-/** @param {string} deviceId */
-export async function next(deviceId) {
-  return api(`/me/player/next?device_id=${encodeURIComponent(deviceId)}`, { method: 'POST' });
-}
-
-/** @param {string} deviceId */
-export async function previous(deviceId) {
-  return api(`/me/player/previous?device_id=${encodeURIComponent(deviceId)}`, { method: 'POST' });
 }
 
 /** @param {number} positionMs - clamped at the call site; Spotify rejects negatives. */
@@ -411,11 +409,6 @@ export async function setShuffle(on) {
 export async function setRepeat(mode) {
   if (!['off', 'context', 'track'].includes(mode)) throw new Error('invalid repeat mode');
   return api(`/me/player/repeat?state=${mode}`, { method: 'PUT' });
-}
-
-/** @returns {Promise<object>} Spotify user profile. */
-export async function getMe() {
-  return api('/me');
 }
 
 /**
@@ -446,12 +439,6 @@ export async function getPlayback() {
     device_id: r.device?.id || null,
     device_name: r.device?.name || '',
   };
-}
-
-/** @returns {Promise<object[]>} up to 20 of the user's playlists. */
-export async function getMyPlaylists() {
-  const r = await api('/me/playlists?limit=20');
-  return r?.items || [];
 }
 
 /**

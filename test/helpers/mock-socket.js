@@ -14,6 +14,8 @@ export class MockSocket extends EventEmitter {
 
   setKeepAlive() { /* no-op */ }
 
+  setTimeout(ms) { this.timeoutMs = ms; }
+
   connect(_port, _host, cb) {
     // Defer so the caller can attach 'connect' / 'error' listeners first.
     setImmediate(() => {
@@ -31,10 +33,14 @@ export class MockSocket extends EventEmitter {
     return true;
   }
 
-  destroy() {
+  // Mirrors net.Socket: destroy(err) emits 'error' before 'close'.
+  destroy(err) {
     if (this.destroyed) return;
     this.destroyed = true;
-    setImmediate(() => this.emit('close'));
+    setImmediate(() => {
+      if (err) this.emit('error', err);
+      this.emit('close');
+    });
   }
 
   // ---- test-only helpers ----

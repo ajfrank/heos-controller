@@ -72,7 +72,7 @@ describe('App-level playStateOverride (audit pass #6)', () => {
     // progress_ms freezes at the displayed effective time, not the raw sample's
     // pre-pause value (which would have been ahead of the displayed bar).
     expect(typeof npProps().playback.progress_ms).toBe('number');
-    expect(api.control).toHaveBeenCalledWith('pause');
+    expect(api.control).toHaveBeenCalledWith('pause', undefined);
   });
 
   it('flips playbackForUI.is_playing synchronously on play tap (when reported state is paused)', async () => {
@@ -93,7 +93,7 @@ describe('App-level playStateOverride (audit pass #6)', () => {
     });
 
     expect(npProps().playback.is_playing).toBe(true);
-    expect(api.control).toHaveBeenCalledWith('play');
+    expect(api.control).toHaveBeenCalledWith('play', undefined);
   });
 
   it('clears the override when the next poll reports a matching is_playing', async () => {
@@ -203,7 +203,7 @@ describe('Next/Previous throttling (300ms minimum spacing)', () => {
     });
 
     expect(api.control).toHaveBeenCalledTimes(1);
-    expect(api.control).toHaveBeenCalledWith('next');
+    expect(api.control).toHaveBeenCalledWith('next', undefined);
   });
 
   it('throttles Previous on the same window as Next (shared rate limit)', async () => {
@@ -223,6 +223,26 @@ describe('Next/Previous throttling (300ms minimum spacing)', () => {
       await Promise.resolve();
     });
     expect(api.control).toHaveBeenCalledTimes(1);
-    expect(api.control).toHaveBeenCalledWith('next');
+    expect(api.control).toHaveBeenCalledWith('next', undefined);
+  });
+});
+
+// Regression (audit #12): App's control() used to drop the second argument,
+// so Shuffle always sent false and Repeat always 400'd "invalid repeat mode".
+describe('shuffle / repeat forward their target value', () => {
+  it('passes the value through to api.control', async () => {
+    api.playbackPosition.mockResolvedValue({
+      playback: { is_playing: true, progress_ms: 0, duration_ms: 200_000, song: 'Old Track' },
+      queue: [],
+    });
+    renderApp(App);
+    await waitFor(() => expect(npProps()).toBeDefined());
+    await act(async () => {
+      npProps().onControl('shuffle', true);
+      npProps().onControl('repeat', 'context');
+      await Promise.resolve();
+    });
+    expect(api.control).toHaveBeenCalledWith('shuffle', true);
+    expect(api.control).toHaveBeenCalledWith('repeat', 'context');
   });
 });

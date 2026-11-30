@@ -94,6 +94,17 @@ describe('SearchResults', () => {
     await waitFor(() => expect(screen.queryByText('X')).not.toBeInTheDocument(), { timeout: 1500 });
   });
 
+  it('drops the "Searching…" spinner when the input is cleared mid-search', async () => {
+    const user = userEvent.setup();
+    api.search.mockImplementation(() => new Promise(() => {})); // never resolves
+    renderSR();
+    const input = screen.getByPlaceholderText(/Search Spotify/i);
+    await user.type(input, 'beatles');
+    await waitFor(() => expect(screen.getByText(/Searching/)).toBeInTheDocument(), { timeout: 1500 });
+    await user.clear(input);
+    await waitFor(() => expect(screen.queryByText(/Searching/)).not.toBeInTheDocument(), { timeout: 1500 });
+  });
+
   it('calls onError when the search rejects', async () => {
     const user = userEvent.setup();
     api.search.mockRejectedValue(new Error('network down'));

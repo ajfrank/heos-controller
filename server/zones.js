@@ -68,6 +68,7 @@ export function getAvrSpeakers() {
 // the UI can surface "Deck offline" instead of silently shrinking the zone
 // when a speaker drops off the HEOS mesh. Zones whose speakers ALL fail to
 // resolve are omitted entirely (no pids = no possible audio path).
+const lastMissing = new Map(); // zone name → last logged missing-speaker list
 export function resolveZones(players, log = console) {
   const cfg = loadConfig();
   const byName = new Map(
@@ -82,8 +83,14 @@ export function resolveZones(players, log = console) {
       if (player) pids.push(String(player.pid));
       else missing.push(sp);
     }
-    if (missing.length) {
-      log.warn?.(`[zones] ${z.name}: speaker(s) not found in HEOS — ${missing.join(', ')}`);
+    // Log only when a zone's missing set changes: resolveZones runs on every
+    // players_changed and grace expiry, and an offline speaker would otherwise
+    // write the same line to journald (on the Pi's SD card) indefinitely.
+    const missingKey = missing.join(', ');
+    if (missingKey !== (lastMissing.get(z.name) || '')) {
+      if (missing.length) log.warn?.(`[zones] ${z.name}: speaker(s) not found in HEOS — ${missingKey}`);
+      else if (lastMissing.has(z.name)) log.info?.(`[zones] ${z.name}: all speakers back`);
+      lastMissing.set(z.name, missingKey);
     }
     if (pids.length) out.push({ name: z.name, pids, missing });
   }
@@ -106,4 +113,4 @@ export function pidsForZones(zones, activeZoneNames) {
 }
 
 // For tests: clear the cached zones.json so a fresh require picks up edits.
-export function _resetZonesCache() { cached = null; cachedAvrSpeakers = null; }
+export function _resetZonesCache() { cached = null; cachedAvrSpeakers = null; lastMissing.clear(); }
