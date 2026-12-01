@@ -443,3 +443,113 @@ describe('api() retry / reauth / error translation', () => {
     expect(refreshCalls).toBe(2);
   });
 });
+
+// ---- Audit #13: latency caches + proactive refresh ----
+
+describe('getDevices cache', () => {
+  it('serves a fresh-enough cached list without another request', async () => {
+    seedTokens();
+    fetchMock.route('GET', '/v1/me/player/devices', devicesFixture);
+    await spotify.getDevices();
+    const d = await spotify.getDevices({ maxAgeMs: 10_000 });
+    expect(d).toHaveLength(3);
+    expect(fetchMock.calls()).toHaveLength(1);
+    expect(spotify.peekDevices()).toHaveLength(3);
+  });
+
+  it('always fetches when no maxAgeMs is given', async () => {
+    seedTokens();
+    fetchMock.route('GET', '/v1/me/player/devices', devicesFixture);
+    await spotify.getDevices();
+    await spotify.getDevices();
+    expect(fetchMock.calls()).toHaveLength(2);
+  });
+
+  it('concurrent callers share one in-flight request', async () => {
+    seedTokens();
+    fetchMock.route('GET', '/v1/me/player/devices', devicesFixture);
+    const [a, b] = await Promise.all([spotify.getDevices(), spotify.getDevices({ maxAgeMs: 5000 })]);
+    expect(a).toBe(b);
+    expect(fetchMock.calls()).toHaveLength(1);
+  });
+
+  it('peekDevices is null before the first fetch', () => {
+    expect(spotify.peekDevices()).toBeNull();
+  });
+});
+
+describe('getTrack cache', () => {
+  it('returns a slim track and serves repeats from memory', async () => {
+    seedTokens();
+    fetchMock.route('GET', '/v1/tracks/abc', { id: 'abc', uri: 'spotify:track:abc', album: { uri: 'spotify:album:x', name: 'X', images: [] }, popularity: 9 });
+    const t1 = await spotify.getTrack('abc');
+    const t2 = await spotify.getTrack('abc');
+    expect(t1).toEqual({ id: 'abc', uri: 'spotify:track:abc', album: { uri: 'spotify:album:x', name: 'X' } });
+    expect(t2).toBe(t1);
+    expect(fetchMock.calls()).toHaveLength(1);
+  });
+
+  it('does not cache a track without an album uri', async () => {
+    seedTokens();
+    fetchMock.route('GET', '/v1/tracks/na', { id: 'na', album: null });
+    await spotify.getTrack('na');
+    await spotify.getTrack('na');
+    expect(fetchMock.calls()).toHaveLength(2);
+  });
+});
+
+describe('search slimming + cache', () => {
+  it('asks for 10 results per type and trims to the rendered fields', async () => {
+    seedTokens();
+    fetchMock.route('GET', '/v1/search', searchFixture);
+    const r = await spotify.search('chill', ['track', 'playlist', 'album']);
+    const url = new URL(fetchMock.calls()[0][0]);
+    expect(url.searchParams.get('limit')).toBe('10');
+    const t = r.tracks.items.find(Boolean);
+    expect(Object.keys(t).sort()).toEqual(['album', 'artists', 'name', 'uri']);
+  });
+
+  it('serves an identical repeat query from cache', async () => {
+    seedTokens();
+    fetchMock.route('GET', '/v1/search', searchFixture);
+    const a = await spotify.search('chill', ['track']);
+    const b = await spotify.search('chill', ['track']);
+    expect(b).toBe(a);
+    expect(fetchMock.calls()).toHaveLength(1);
+    await spotify.search('chill out', ['track']);
+    expect(fetchMock.calls()).toHaveLength(2);
+  });
+
+  it('preserves null items so the client filter still applies', async () => {
+    seedTokens();
+    fetchMock.route('GET', '/v1/search', { tracks: { items: [null, { name: 'T', uri: 'spotify:track:t', artists: [], album: null }] } });
+    const r = await spotify.search('x', ['track']);
+    expect(r.tracks.items[0]).toBeNull();
+    expect(r.tracks.items[1].name).toBe('T');
+  });
+});
+
+describe('refreshIfExpiringSoon', () => {
+  it('refreshes a token that expires within the window', async () => {
+    const tokenPath = seedTokens({ access_token: 'old', expires_at: Date.now() + 60_000 });
+    fetchMock.route('POST', 'accounts.spotify.com/api/token', () => ({ access_token: 'new', expires_in: 3600 }));
+    await expect(spotify.refreshIfExpiringSoon()).resolves.toBe(true);
+    expect(JSON.parse(fakeFiles[tokenPath]).access_token).toBe('new');
+  });
+
+  it('leaves a token with plenty of life alone', async () => {
+    seedTokens({ expires_at: Date.now() + 30 * 60_000 });
+    await expect(spotify.refreshIfExpiringSoon()).resolves.toBe(false);
+    expect(fetchMock.calls()).toHaveLength(0);
+  });
+
+  it('is silent when the refresh fails', async () => {
+    seedTokens({ expires_at: Date.now() + 1000 });
+    fetchMock.route('POST', 'accounts.spotify.com/api/token', { status: 500, body: 'boom' });
+    await expect(spotify.refreshIfExpiringSoon()).resolves.toBe(false);
+  });
+
+  it('is a no-op when Spotify is not connected', async () => {
+    await expect(spotify.refreshIfExpiringSoon()).resolves.toBe(false);
+  });
+});

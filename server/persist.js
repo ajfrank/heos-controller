@@ -55,7 +55,9 @@ export function writeJson(name, value) {
   // background device-cache poll can't clobber each other's tmp file when
   // they both target spotify-devices.json at the same instant.
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(value, null, 2), { mode: 0o600 });
+  // Compact JSON: these are machine-read only, and the play log is rewritten on
+  // every play — pretty-printing roughly doubled the bytes hitting the SD card.
+  fs.writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
   try { fs.chmodSync(tmp, 0o600); }
   catch (e) { console.warn('[persist] chmod failed:', e.message); }
   fs.renameSync(tmp, file);

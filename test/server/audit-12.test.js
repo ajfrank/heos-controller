@@ -51,6 +51,8 @@ describe('/api/play audit-12 fixes', () => {
     const { app, state, spotify, heos, store } = buildTestApp({
       spotify: {
         transferPlayback: vi.fn().mockRejectedValue(new Error('Spotify API failed: 404 Device not found')),
+        // The live retry on B is a targeted play; make it fail too.
+        play: vi.fn().mockRejectedValue(new Error('Spotify is having a hiccup — try again in a sec.')),
       },
     });
     state.setPlayers([{ pid: '1', name: 'A' }, { pid: '2', name: 'B' }]);
@@ -70,7 +72,7 @@ describe('/api/play audit-12 fixes', () => {
     let storeRef;
     const { app, state, spotify, store } = buildTestApp({
       spotify: {
-        transferPlayback: vi.fn(async () => {
+        play: vi.fn(async () => {
           // Background poll lands while /api/play is awaiting Spotify.
           storeRef['spotify-devices.json'] = { ...storeRef['spotify-devices.json'], 9: 'd-new' };
         }),

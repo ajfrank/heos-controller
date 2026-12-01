@@ -483,6 +483,9 @@ describe('POST /api/play', () => {
 
   // The live path has no wake excuse — Spotify already listed the device, so
   // the same error means something genuinely wrong. Fail fast, no ladder.
+  // The live path gets one targeted play plus ONE transfer→play fallback; it
+  // never runs the 3-step wake ladder, and never re-targets the id that just
+  // failed through the wake path.
   it('does not retry the play ladder on the live path', async () => {
     const { app, state, spotify } = buildTestApp({
       spotify: {
@@ -496,7 +499,9 @@ describe('POST /api/play', () => {
 
     const res = await request(app).post('/api/play').send({ uri: 'spotify:track:abc' });
     expect(res.status).toBe(500);
-    expect(spotify.play).toHaveBeenCalledTimes(1);
+    expect(spotify.play).toHaveBeenCalledTimes(2);
+    expect(spotify.transferPlayback).toHaveBeenCalledTimes(1);
+    expect(spotify.transferPlayback).toHaveBeenCalledWith('d-bar', false);
   });
 
   it('recovers a stale-cache wake failure by re-resolving via a fresh getDevices and retrying', async () => {
@@ -520,10 +525,10 @@ describe('POST /api/play', () => {
     const res = await request(app).post('/api/play').send({ uri: 'spotify:track:abc' });
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({ ok: true, via: 'spotify-connect-live', device_id: 'd-fresh' });
-    // First transfer used the stale id on wake path; retry used the fresh id
-    // on the live path (play=false, since we found it in a live getDevices).
-    expect(spotify.transferPlayback).toHaveBeenNthCalledWith(1, 'd-stale', true);
-    expect(spotify.transferPlayback).toHaveBeenNthCalledWith(2, 'd-fresh', false);
+    // First transfer used the stale id on the wake path; the retry found the
+    // speaker live, so it's a single targeted play — no second transfer.
+    expect(spotify.transferPlayback).toHaveBeenCalledTimes(1);
+    expect(spotify.transferPlayback).toHaveBeenCalledWith('d-stale', true);
     // Cache overwritten with the fresh id so the next tap goes straight to live.
     expect(store['spotify-devices.json']).toEqual({ '1': 'd-fresh' });
     // Actual URI is honored via the follow-up play — this is the payoff of
@@ -625,7 +630,7 @@ describe('POST /api/play', () => {
     expect(store['spotify-devices.json']).toEqual({ '2': 'd-lr' });
   });
 
-  it('promotes the matched zone to group leader and transfers playback', async () => {
+  it('promotes the matched zone to group leader and plays on it in one call', async () => {
     const { app, state, spotify, heos } = buildTestApp();
     // All three speakers in one zone so they're all in activePids.
     seed(state,
@@ -641,7 +646,9 @@ describe('POST /api/play', () => {
     const res = await request(app).post('/api/play').send({ uri: 'spotify:track:abc' });
     expect(res.status).toBe(200);
     expect(heos.applyGroup).toHaveBeenCalledWith(['2', '1', '3'], { force: true });
-    expect(spotify.transferPlayback).toHaveBeenCalledWith('d-living', false);
+    // Live path: PUT /me/player/play?device_id= moves the session AND starts
+    // the URI, so there's no separate transfer round-trip.
+    expect(spotify.transferPlayback).not.toHaveBeenCalled();
     expect(spotify.play).toHaveBeenCalledWith('d-living', {
       contextUri: 'spotify:album:default',
       offsetUri: 'spotify:track:abc',
@@ -708,15 +715,31 @@ describe('POST /api/play', () => {
     spotify.getDevices.mockResolvedValue([{ id: 'd', name: '  living room  ' }]);
     const res = await request(app).post('/api/play').send({ uri: 'spotify:track:1' });
     expect(res.status).toBe(200);
-    expect(spotify.transferPlayback).toHaveBeenCalledWith('d', false);
+    expect(spotify.play).toHaveBeenCalledWith('d', expect.any(Object));
   });
 
-  it('falls back to substring match when no exact device name matches', async () => {
+  // The old substring fallback let a sleeping "Kitchen" match a "Kitchen Echo
+  // Dot" and hand the session to the Echo. Only exact names (or a live device
+  // whose id we've cached for that speaker) count.
+  it('never substring-matches a foreign device (Kitchen ≠ Kitchen Echo Dot)', async () => {
     const { app, state, spotify } = buildTestApp();
+    seed(state, [{ pid: '1', name: 'Kitchen' }], ['Kitchen']);
+    spotify.getDevices.mockResolvedValue([{ id: 'd-echo', name: 'Kitchen Echo Dot' }]);
+    const res = await request(app).post('/api/play').send({ uri: 'spotify:track:1' });
+    expect(res.status).toBe(404);
+    expect(spotify.play).not.toHaveBeenCalled();
+    expect(spotify.transferPlayback).not.toHaveBeenCalled();
+  });
+
+  it('matches a live device by cached id when its Connect name drifted', async () => {
+    const { app, state, spotify, store } = buildTestApp();
     seed(state, [{ pid: '1', name: 'Bar' }], ['Bar']);
-    spotify.getDevices.mockResolvedValue([{ id: 'd', name: 'Bar Speaker' }]);
-    await request(app).post('/api/play').send({ uri: 'spotify:track:1' });
-    expect(spotify.transferPlayback).toHaveBeenCalledWith('d', false);
+    store['spotify-devices.json'] = { 1: 'd-bar' };
+    spotify.getDevices.mockResolvedValue([{ id: 'd-bar', name: 'Basement Bar (renamed)' }]);
+    const res = await request(app).post('/api/play').send({ uri: 'spotify:track:1' });
+    expect(res.status).toBe(200);
+    expect(res.body.via).toBe('spotify-connect-live');
+    expect(spotify.play).toHaveBeenCalledWith('d-bar', expect.any(Object));
   });
 });
 
@@ -806,10 +829,10 @@ describe('POST /api/volume', () => {
   });
 });
 
-// H1: when /api/play's transferPlayback fails after applyGroup succeeds, speakers
+// H1: when /api/play's Spotify handoff fails after applyGroup succeeds, speakers
 // stay grouped with no audio. The route now snapshots the prior group and
-// restores it.
-describe('POST /api/play rollback on transferPlayback failure', () => {
+// restores it. (The live path's handoff is the targeted play itself.)
+describe('POST /api/play rollback on Spotify handoff failure', () => {
   it('restores the prior group and surfaces the Spotify error as 500', async () => {
     const { app, state, spotify, heos } = buildTestApp({
       heos: {
@@ -818,7 +841,7 @@ describe('POST /api/play rollback on transferPlayback failure', () => {
         ]),
       },
       spotify: {
-        transferPlayback: vi.fn().mockRejectedValue(new Error('transfer boom')),
+        play: vi.fn().mockRejectedValue(new Error('transfer boom')),
       },
     });
     state.setPlayers([
@@ -844,7 +867,7 @@ describe('POST /api/play rollback on transferPlayback failure', () => {
   it('falls back to ungrouping the leader when no prior group existed', async () => {
     const { app, state, spotify, heos } = buildTestApp({
       heos: { getGroups: vi.fn().mockResolvedValue([]) },
-      spotify: { transferPlayback: vi.fn().mockRejectedValue(new Error('nope')) },
+      spotify: { play: vi.fn().mockRejectedValue(new Error('nope')) },
     });
     state.setPlayers([{ pid: '1', name: 'Bar' }, { pid: '2', name: 'Living Room' }]);
     state.setZones([{ name: 'Both', pids: ['1', '2'] }]);

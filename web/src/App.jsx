@@ -181,7 +181,10 @@ export default function App() {
     // wondering if her tap registered. Cancelled the moment play resolves.
     const wakeHint = setTimeout(() => showToast('Waking speakers…'), 700);
     try {
-      const r = await api.play(itemBody);
+      // Send the selection we're showing. A zone tap and this play tap are
+      // separate requests and can reach the server out of order; carrying the
+      // zones here means the play always targets what the user sees selected.
+      const r = await api.play({ ...itemBody, zones: snap.activeZones });
       clearTimeout(wakeHint);
       showToast('Playing');
       if (r?.device_id) {

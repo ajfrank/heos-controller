@@ -129,16 +129,47 @@ describe('GET /api/playback/position', () => {
       },
     });
     const r1 = await request(app).get('/api/playback/position');
+    // Track change: the poll answers WITHOUT waiting on the queue (that's the
+    // poll that flips the UI to the new song). The stale queue doesn't contain
+    // tk-B, so it's dropped rather than offering a wrong "next".
     const r2 = await request(app).get('/api/playback/position');
     expect(r1.body.queue).toEqual(queueA);
-    expect(r2.body.queue).toEqual(queueB);
-    expect(spotify.getQueue).toHaveBeenCalledTimes(2); // track-change invalidated the cache
+    expect(r2.body.queue).toEqual([]);
+    expect(spotify.getQueue).toHaveBeenCalledTimes(2); // track-change refresh kicked off
+    // The background refresh lands for the next poll.
+    const r3 = await request(app).get('/api/playback/position');
+    expect(r3.body.queue).toEqual(queueB);
+  });
+
+  it('advances the stale queue past the new track while the refresh runs', async () => {
+    const queueA = [
+      { song: 'B', artist: '', image_url: '', uri: 'spotify:track:tk-B' },
+      { song: 'C', artist: '', image_url: '', uri: 'spotify:track:tk-C' },
+    ];
+    let tick = 0;
+    let releaseQueue;
+    const { app } = buildTestApp({
+      spotify: {
+        getPlayback: vi.fn(async () => ({ is_playing: true, progress_ms: 1, track_id: ++tick === 1 ? 'tk-A' : 'tk-B' })),
+        getQueue: vi.fn()
+          .mockResolvedValueOnce(queueA)
+          .mockImplementationOnce(() => new Promise((r) => { releaseQueue = r; })),
+      },
+    });
+    await request(app).get('/api/playback/position');
+    const r2 = await request(app).get('/api/playback/position');
+    // Skip to B: queue[0] is now C, served before the slow refresh resolves.
+    expect(r2.body.queue).toEqual([queueA[1]]);
+    releaseQueue([]);
   });
 
   it('keeps prior cached queue when a refresh attempt fails (transient error)', async () => {
-    const queueA = [{ song: 'After A', artist: 'X', image_url: '', uri: 'spotify:track:after-a' }];
+    const queueA = [
+      { song: 'B', artist: 'X', image_url: '', uri: 'spotify:track:tk-B' },
+      { song: 'C', artist: 'X', image_url: '', uri: 'spotify:track:tk-C' },
+    ];
     let tick = 0;
-    const { app } = buildTestApp({
+    const { app, spotify } = buildTestApp({
       spotify: {
         getPlayback: vi.fn(async () => ({
           is_playing: true,
@@ -152,10 +183,14 @@ describe('GET /api/playback/position', () => {
     });
     const r1 = await request(app).get('/api/playback/position');
     const r2 = await request(app).get('/api/playback/position');
+    await vi.waitFor(() => expect(spotify.getQueue).toHaveBeenCalledTimes(2));
+    const r3 = await request(app).get('/api/playback/position');
     expect(r1.body.queue).toEqual(queueA);
-    // Cache fall-back: the failed refresh leaves the prior queue in place
-    // rather than blanking it, so the optimistic-skip use case keeps working.
-    expect(r2.body.queue).toEqual(queueA);
+    // Cache fall-back: the failed background refresh leaves the (advanced)
+    // cached queue in place rather than blanking it, so the optimistic-skip
+    // use case keeps working.
+    expect(r2.body.queue).toEqual([queueA[1]]);
+    expect(r3.body.queue).toEqual([queueA[1]]);
   });
 });
 

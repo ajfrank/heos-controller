@@ -58,4 +58,17 @@ describe('App play() single-flight (T1.1)', () => {
     });
     expect(api.play).toHaveBeenCalledTimes(2);
   });
+
+  // A zone tap and the play tap are separate requests that can reach the
+  // server out of order, so play carries the selection the user is looking at.
+  it('sends the currently selected zones with the play request', async () => {
+    api.play.mockResolvedValueOnce({ ok: true });
+    renderApp(App);
+    await waitFor(() => expect(testCtx.getCapturedProps('QuickPicks')).toBeDefined());
+    await act(async () => {
+      testCtx.getCapturedProps('QuickPicks').onPlay({ uri: 'spotify:track:r', label: 'R' });
+      await Promise.resolve();
+    });
+    expect(api.play).toHaveBeenCalledWith({ uri: 'spotify:track:r', label: 'R', zones: ['Bar'] });
+  });
 });

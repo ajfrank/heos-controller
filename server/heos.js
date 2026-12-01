@@ -8,6 +8,7 @@ import net from 'node:net';
 import dgram from 'node:dgram';
 import { EventEmitter } from 'node:events';
 import { StringDecoder } from 'node:string_decoder';
+import { readJson, writeJson } from './persist.js';
 
 const HEOS_PORT = 1255;
 const SSDP_ADDR = '239.255.255.250';
@@ -24,11 +25,31 @@ const COMMAND_TIMEOUT_MS = 8000;
 // net.Socket has no connect timeout of its own; a speaker that's powered off
 // but still in the ARP cache black-holes SYNs for ~2 min on Linux.
 const CONNECT_TIMEOUT_MS = 5000;
-const RECONNECT_DELAY_MS = 5000;
+// Reconnect backoff, indexed by consecutive failures (last entry repeats). The
+// first retry is fast: most drops are a transient reset (including our own
+// timeout watchdog) where the speaker is answering again within a second, and
+// every millisecond here is a window where /api/play answers 503.
+const RECONNECT_DELAYS_MS = [500, 1000, 2000, 5000];
 // After this many failed reconnects (~30s) re-run SSDP so a speaker that left
 // for good (unplugged, new DHCP lease) doesn't strand us on a dead IP while the
 // rest of the mesh could serve the CLI. Skipped when HEOS_HOST is pinned.
-const REDISCOVER_AFTER_FAILURES = 6;
+const REDISCOVER_AFTER_FAILURES = 8;
+// Boot fast-path: the last host we successfully connected to is tried first,
+// with a short connect timeout, before falling back to SSDP. A live speaker
+// answers a LAN SYN in milliseconds; 1.5s only matters when it's gone.
+const REMEMBERED_HOST_FILE = 'heos-host.json';
+const REMEMBERED_CONNECT_TIMEOUT_MS = 1500;
+// /api/play forces a set_group before every playback, because HEOS's
+// get_groups has been seen lying about group state. But when WE applied this
+// exact ordered group moments ago (typically the zone-select pre-group) and
+// HEOS hasn't reported any group/player change since, re-issuing it is pure
+// latency (150-300ms, or a multi-second EID13 ladder). Our own successful
+// set_group is stronger evidence than get_groups, so it's trusted this long.
+const APPLIED_GROUP_TRUST_MS = 60_000;
+// HEOS echoes our own set_group back as event/groups_changed. Change events
+// that land while our set_group is in flight, or within this long after it
+// settled, are treated as that echo rather than an external change.
+const OWN_GROUP_ECHO_MS = 3000;
 // Consecutive command timeouts with no response at all in between means the
 // connection is wedged (speaker alive enough to ACK keepalives, CLI not
 // answering). Tear the socket down so the reconnect path resets everything.
@@ -57,7 +78,9 @@ function discover() {
       'M-SEARCH * HTTP/1.1\r\n' +
         `HOST: ${SSDP_ADDR}:${SSDP_PORT}\r\n` +
         'MAN: "ssdp:discover"\r\n' +
-        'MX: 2\r\n' +
+        // MX is the max random delay (s) a responder waits before answering.
+        // 1 is the UPnP minimum and halves expected discovery time vs 2.
+        'MX: 1\r\n' +
         `ST: ${SSDP_TARGET}\r\n\r\n`
     );
 
@@ -148,12 +171,30 @@ class HeosClient extends EventEmitter {
     // Set by getHeos() when the host came from SSDP; null keeps reconnect
     // pinned to this.host (HEOS_HOST, tests).
     this.rediscover = null;
+    // Per-client connect timeout override (the remembered-host fast path uses
+    // a shorter one). null → CONNECT_TIMEOUT_MS.
+    this.connectTimeoutMs = null;
+    // Last group we applied successfully: { key: orderedPids.join(','), at }.
+    // See APPLIED_GROUP_TRUST_MS. Cleared on disconnect and on any external
+    // group/player change event.
+    this._lastApplied = null;
+    this._groupSetsInflight = 0;
+    this._ownGroupSettledAt = 0;
   }
 
-  /** @param {string} host - HEOS speaker IP. Opens the TCP connection and subscribes to change events. */
-  async connect(host) {
+  /**
+   * @param {string} host - HEOS speaker IP. Opens the TCP connection and subscribes to change events.
+   * @param {{connectTimeoutMs?: number}} [opts]
+   */
+  async connect(host, { connectTimeoutMs } = {}) {
     this.host = host;
-    await this._open();
+    if (connectTimeoutMs) this.connectTimeoutMs = connectTimeoutMs;
+    try {
+      await this._open();
+    } finally {
+      // The short timeout is only for the first attempt; reconnects use the default.
+      this.connectTimeoutMs = null;
+    }
     // Register for change events so the UI can stay in sync.
     try {
       await this.send('system/register_for_change_events', { enable: 'on' });
@@ -175,7 +216,7 @@ class HeosClient extends EventEmitter {
       this._liveSock = sock;
       if (prev && !prev.destroyed) prev.destroy();
 
-      sock.setTimeout(CONNECT_TIMEOUT_MS);
+      sock.setTimeout(this.connectTimeoutMs || CONNECT_TIMEOUT_MS);
       const onConnectTimeout = () => sock.destroy(new Error(`connect to ${this.host} timed out`));
       sock.once('timeout', onConnectTimeout);
 
@@ -218,6 +259,8 @@ class HeosClient extends EventEmitter {
         // drain state that now belongs to its successor.
         if (sock !== this._liveSock) return;
         this.socket = null;
+        // Group state may change while we can't hear events; stop trusting it.
+        this._lastApplied = null;
         // Drain any in-flight commands so callers fail fast instead of hanging
         // until their per-command 8s timeout. Critical for the overnight
         // ETIMEDOUT → reconnect path: stale entries left in `pending` would
@@ -252,6 +295,7 @@ class HeosClient extends EventEmitter {
     // The bootstrap's own retry ladder (server/index.js) owns recovery until
     // then, and it's the only thing holding a usable reference to us.
     if (!this._everConnected) return;
+    const delay = RECONNECT_DELAYS_MS[Math.min(this._reconnectFailures, RECONNECT_DELAYS_MS.length - 1)];
     this.reconnectTimer = setTimeout(async () => {
       this.reconnectTimer = null;
       if (this.rediscover && this._reconnectFailures >= REDISCOVER_AFTER_FAILURES) {
@@ -275,7 +319,7 @@ class HeosClient extends EventEmitter {
         if (this._liveSock && !this._liveSock.destroyed) this._liveSock.destroy();
         this._scheduleReconnect();
       }
-    }, RECONNECT_DELAY_MS);
+    }, delay);
   }
 
   _onData(chunk) {
@@ -306,6 +350,7 @@ class HeosClient extends EventEmitter {
     const cmd = frame?.heos?.command || '';
     // Events use the "event/..." prefix and never resolve a pending command.
     if (cmd.startsWith('event/')) {
+      if (cmd === 'event/groups_changed' || cmd === 'event/players_changed') this._onExternalGroupChange();
       this.emit('event', frame);
       return;
     }
@@ -453,7 +498,28 @@ class HeosClient extends EventEmitter {
 
   /** @param {string[]} pids - first is leader; single-element array ungroups. */
   async setGroup(pids) {
-    return this.send('group/set_group', { pid: pids.join(',') });
+    // Any set_group (including the EID7 ladder's ungroup) invalidates the
+    // record; _setGroupWithRetries re-marks it once the desired group lands.
+    this._lastApplied = null;
+    this._groupSetsInflight += 1;
+    try {
+      return await this.send('group/set_group', { pid: pids.join(',') });
+    } finally {
+      this._groupSetsInflight -= 1;
+      this._ownGroupSettledAt = Date.now();
+    }
+  }
+
+  _onExternalGroupChange() {
+    if (!this._lastApplied) return;
+    const echo = this._groupSetsInflight > 0 || Date.now() - this._ownGroupSettledAt < OWN_GROUP_ECHO_MS;
+    if (!echo) this._lastApplied = null;
+  }
+
+  /** @param {string[]} pids @returns {boolean} true if we applied exactly this ordered group recently and nothing has changed since. */
+  _isFreshlyApplied(pids) {
+    const a = this._lastApplied;
+    return !!a && a.key === pids.map(idStr).join(',') && Date.now() - a.at < APPLIED_GROUP_TRUST_MS;
   }
 
   /**
@@ -542,7 +608,14 @@ class HeosClient extends EventEmitter {
     // rejoined the mesh resolves to one pid. Solo sets fall through to the
     // diff path below, whose single-pid branch already does the right thing
     // (ungroup only if currently a slave, otherwise no-op).
+    //
+    // The one exception: we applied this exact ordered group ourselves within
+    // APPLIED_GROUP_TRUST_MS and HEOS hasn't reported a change since (see
+    // _onExternalGroupChange). That's the zone-select → play flow, and
+    // skipping the duplicate set_group there is the single biggest latency
+    // win on a play tap.
     if (force && pids.length > 1) {
+      if (this._isFreshlyApplied(pids)) return;
       return this._setGroupWithRetries(pids, null);
     }
 
@@ -593,6 +666,12 @@ class HeosClient extends EventEmitter {
    *   the happy path we save the round-trip entirely.
    */
   async _setGroupWithRetries(pids, knownGroups) {
+    const result = await this._setGroupWithRetriesInner(pids, knownGroups);
+    if (pids.length > 1) this._lastApplied = { key: pids.map(idStr).join(','), at: Date.now() };
+    return result;
+  }
+
+  async _setGroupWithRetriesInner(pids, knownGroups) {
     try {
       return await this.setGroup(pids);
     } catch (e) {
@@ -672,16 +751,52 @@ class HeosClient extends EventEmitter {
 
 let singleton = null;
 
-export async function getHeos() {
+/**
+ * Connect (once) to a HEOS speaker. Host preference: HEOS_HOST if pinned, else
+ * the last host we connected to (short timeout), else SSDP discovery.
+ * @param {{persist?: {read: Function, write: Function}, log?: Console}} [opts]
+ */
+export async function getHeos({ persist = { read: readJson, write: writeJson }, log = console } = {}) {
   if (singleton) return singleton;
-  const host = process.env.HEOS_HOST || (await discover());
-  console.log(`[heos] connecting to ${host}`);
-  const client = new HeosClient();
-  if (!process.env.HEOS_HOST) client.rediscover = discover;
-  await client.connect(host);
-  console.log(`[heos] connected`);
+  const pinned = process.env.HEOS_HOST;
+  let client = null;
+  if (!pinned) {
+    const remembered = persist.read(REMEMBERED_HOST_FILE, null)?.host;
+    if (typeof remembered === 'string' && remembered) {
+      log.log(`[heos] connecting to ${remembered} (last known)`);
+      const c = new HeosClient();
+      try {
+        await c.connect(remembered, { connectTimeoutMs: REMEMBERED_CONNECT_TIMEOUT_MS });
+        client = c;
+      } catch (e) {
+        log.warn(`[heos] last known host ${remembered} unreachable (${e.message}), discovering`);
+      }
+    }
+  }
+  if (!client) {
+    const host = pinned || (await discover());
+    log.log(`[heos] connecting to ${host}`);
+    client = new HeosClient();
+    await client.connect(host);
+  }
+  log.log('[heos] connected');
+  if (!pinned) {
+    client.rediscover = discover;
+    let saved = null;
+    const remember = (host) => {
+      if (!host || host === saved) return;
+      try { persist.write(REMEMBERED_HOST_FILE, { host }); saved = host; }
+      catch (e) { log.warn('[heos] could not persist host:', e.message); }
+    };
+    remember(client.host);
+    // Rediscovery after a speaker leaves can land on a new host.
+    client.on('connected', remember);
+  }
   singleton = client;
   return client;
 }
+
+// Test seam: getHeos() memoizes its client for the process lifetime.
+export function _resetHeosSingleton() { singleton = null; }
 
 export { HeosClient, discover };

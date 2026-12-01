@@ -36,7 +36,7 @@ npm install
 
 ### 4. (Optional) Set HEOS speaker IP
 
-The server auto-discovers a HEOS speaker via SSDP. If discovery is flaky on your network, find any HEOS speaker's IP (it's in the official HEOS app under Settings → My Devices) and add to `.env`:
+The server auto-discovers a HEOS speaker via SSDP and remembers the last one it connected to (`~/.heos-controller/heos-host.json`). Later boots try that host first and fall back to SSDP only if it's unreachable. If discovery is flaky on your network, find any HEOS speaker's IP (it's in the official HEOS app under Settings → My Devices) and add to `.env`:
 
 ```
 HEOS_HOST=192.168.1.42

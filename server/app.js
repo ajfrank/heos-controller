@@ -88,6 +88,12 @@ const DEVICE_UNKNOWN_RE = /not found|NO_ACTIVE_DEVICE|Device not found/i;
 const DEVICE_WAKING_RE = /not found|NO_ACTIVE_DEVICE|Device not found|Restriction violated/i;
 // Backoff ladder for the post-wake play. First entry is 0 (immediate attempt).
 const PLAY_WAKE_RETRY_DELAYS_MS = [0, 800, 2000];
+// How stale a Spotify device list /api/play will accept. Zone selection
+// prefetches the list and the background poll refreshes it, so a play tap
+// shortly after picking zones skips a ~300ms Spotify round-trip. A Connect
+// device doesn't fall asleep within seconds of being listed; if one somehow
+// did, the live-path recovery below re-resolves against a fresh list.
+const PLAY_DEVICES_MAX_AGE_MS = 10_000;
 // How long a pid must stay absent from state.players before refreshDeviceCache
 // drops its cached Spotify device id. 30 min is far past any nap or mesh
 // hiccup (player-cache.js smooths up to 30s) but still collects entries for
@@ -154,6 +160,28 @@ export function createApp({ heos, spotify, state, avr = denonAvr, persist = { re
     groupChain = next.catch(() => {});
     return next;
   }
+
+  // The pid HEOS is actually using as group leader, as far as we last told
+  // it. /api/play may promote a non-first pid (whichever one Spotify can see),
+  // and transport controls / stop-all must target that leader, not a slave.
+  let lastLeaderPid = null;
+  const leaderPid = () => {
+    const pids = state.activePids;
+    return lastLeaderPid && pids.includes(lastLeaderPid) ? lastLeaderPid : pids[0];
+  };
+  const readDeviceCache = () => persist.read(DEVICE_CACHE_FILE, {}) || {};
+  // Order active pids leader-first using the same preference /api/play uses
+  // (a speaker Spotify can currently see, else one with a cached device id),
+  // based on what we already know — no network. When the zone-select
+  // pre-group picks the same leader play will, play's forced re-group is a
+  // no-op (see HeosClient._isFreshlyApplied).
+  const orderLeaderFirst = (pids) => {
+    if (pids.length < 2) return pids;
+    const cache = readDeviceCache();
+    const live = findMatchingDevice(spotify.peekDevices?.() || [], pids, state.players, cache);
+    const lead = live?.leaderPid ?? pids.find((p) => cache[p]) ?? pids[0];
+    return [lead, ...pids.filter((p) => p !== lead)];
+  };
 
   const app = express();
   // Gzip the bundle (~603KB → ~180KB) and JSON responses. Place before
@@ -269,6 +297,10 @@ export function createApp({ heos, spotify, state, avr = denonAvr, persist = { re
     if (unknown.length) {
       return res.status(400).json({ error: `unknown zone(s): ${unknown.join(', ')}` });
     }
+    // Warm the Spotify device list (and with it the access token and the TLS
+    // connection) while HEOS regroups. Picking zones is the strongest signal
+    // that a play tap is coming; this takes a Spotify round-trip off it.
+    if (spotify.isConnected()) Promise.resolve(spotify.getDevices?.()).catch(() => {});
     if (zonesInflight) {
       // Drop into the pending batch — replace zones with the latest desired
       // (intermediate taps are stale by definition), attach this response.
@@ -288,8 +320,11 @@ export function createApp({ heos, spotify, state, avr = denonAvr, persist = { re
         await serializeGroupOp(async () => {
           state.setActiveZones(cur.zones);
           try {
-            const pids = state.activePids;
-            if (pids.length) await getH().applyGroup(pids);
+            const pids = orderLeaderFirst(state.activePids);
+            if (pids.length) {
+              await getH().applyGroup(pids);
+              lastLeaderPid = pids[0];
+            }
             for (const r of cur.responses) r.json({ ok: true });
           } catch (e) {
             // KEEP the selection. Pre-grouping here is an optimization, not a
@@ -332,11 +367,48 @@ export function createApp({ heos, spotify, state, avr = denonAvr, persist = { re
     }
   });
 
+  // Validate the body before taking the group lock, so a malformed request
+  // answers immediately instead of queueing behind an in-flight regroup.
+  // Returns an error string, or null when the body is acceptable.
+  function validatePlayBody(body) {
+    const { uri, label, sublabel, art, badge, zones } = body || {};
+    if (zones != null) {
+      if (!Array.isArray(zones) || zones.some((z) => typeof z !== 'string')) return 'zones must be an array of zone names';
+      const known = new Set(state.zones.map((z) => z.name));
+      const unknown = zones.filter((z) => !known.has(z));
+      if (unknown.length) return `unknown zone(s): ${unknown.join(', ')}`;
+    }
+    if (!uri) return 'uri required';
+    // Validate the URI shape before we hand it to Spotify. A malformed body
+    // would otherwise surface as an opaque Spotify 4xx.
+    if (!SPOTIFY_URI_RE.test(String(uri))) return 'uri must be a Spotify URI like spotify:track:<id>';
+    // Cap label/sublabel/badge so a malformed client can't persist a 99KB
+    // string into recents.json + play-log.json (express.json's 100KB total-body
+    // cap leaves room for one giant field). Non-strings (e.g. label: {}) would
+    // be persisted and broadcast to every tablet, where rendering an object as
+    // a React child crashes Quick Picks.
+    const badField = (v) => v != null && (typeof v !== 'string' || v.length > 200);
+    if (badField(label) || badField(sublabel) || badField(badge) || (art != null && typeof art !== 'string')) {
+      return 'label/sublabel/badge must be strings of 200 characters or fewer';
+    }
+    return null;
+  }
+
   app.post('/api/play', async (req, res) => {
+    const invalid = validatePlayBody(req.body);
+    if (invalid) return res.status(400).json({ error: invalid });
     await serializeGroupOp(() => playHandler(req, res));
   });
   async function playHandler(req, res) {
     try {
+      // The client sends the zone selection it is looking at. A zone tap and
+      // the play tap are separate HTTP requests on separate connections, so
+      // the play can arrive BEFORE the /api/zones/active it follows — it then
+      // used to play on the previous selection, or 400 "No active zones".
+      // Adopting the client's selection here (inside the group lock) makes
+      // the order irrelevant; the zone POST that lands later is a no-op.
+      const bodyZones = req.body?.zones;
+      if (Array.isArray(bodyZones)) state.setActiveZones(bodyZones);
       const pids = state.activePids;
       if (!pids.length) return res.status(400).json({ error: 'No active zones selected' });
       // Snapshot the wife-set volumes BEFORE we do anything that could wake
@@ -349,24 +421,8 @@ export function createApp({ heos, spotify, state, avr = denonAvr, persist = { re
       for (const pid of pids) {
         if (typeof state.volumes[pid] === 'number') priorVolumes[pid] = state.volumes[pid];
       }
-      const { uri, label, sublabel, art, badge } = req.body || {};
-      if (!uri) return res.status(400).json({ error: 'uri required' });
-      // Validate the URI shape before we hand it to Spotify. A malformed body
-      // would otherwise surface as an opaque Spotify 4xx — easier to debug
-      // here at the entry point.
-      if (!SPOTIFY_URI_RE.test(String(uri))) {
-        return res.status(400).json({ error: 'uri must be a Spotify URI like spotify:track:<id>' });
-      }
-      // Cap label/sublabel/badge so a malformed client can't persist a 99KB
-      // string into recents.json + play-log.json (express.json's 100KB total-body
-      // cap leaves room for one giant field). Bloated entries fatten every
-      // subsequent boot's hydration and WS snapshot.
-      // Non-strings (e.g. label: {}) would be persisted and broadcast to every
-      // tablet, where rendering an object as a React child crashes Quick Picks.
-      const badField = (v) => v != null && (typeof v !== 'string' || v.length > 200);
-      if (badField(label) || badField(sublabel) || badField(badge) || (art != null && typeof art !== 'string')) {
-        return res.status(400).json({ error: 'label/sublabel/badge must be strings of 200 characters or fewer' });
-      }
+      const { uri, label, sublabel, art, badge } = req.body;
+      const playerByPid = new Map(state.players.map((p) => [String(p.pid), p]));
 
       // Spotify only needs ONE speaker in the HEOS group to be a Connect device —
       // HEOS group sync mirrors audio to the rest. Pick the first active zone that
@@ -379,7 +435,7 @@ export function createApp({ heos, spotify, state, avr = denonAvr, persist = { re
       const h = getH();
       const isTrack = uri.includes(':track:');
       const [seen, groups, track] = await Promise.all([
-        spotify.getDevices().catch((e) => {
+        spotify.getDevices({ maxAgeMs: PLAY_DEVICES_MAX_AGE_MS }).catch((e) => {
           if (e.message === REAUTH_SENTINEL) throw e;
           return [];
         }),
@@ -396,18 +452,18 @@ export function createApp({ heos, spotify, state, avr = denonAvr, persist = { re
       // none of our pids match, fall back to cached device IDs from prior
       // sessions — Spotify's transferPlayback can wake an idle Connect
       // daemon by ID even when /me/player/devices doesn't list it.
-      const liveMatch = findMatchingDevice(seen, pids, state.players);
+      const deviceCache = readDeviceCache();
+      const liveMatch = findMatchingDevice(seen, pids, state.players, deviceCache);
       let resolvedDeviceId = liveMatch?.device?.id ?? null;
       let resolvedDeviceName = liveMatch?.device?.name ?? null;
       let leaderPid = liveMatch?.leaderPid ?? null;
       let via = liveMatch ? 'spotify-connect-live' : null;
 
-      const deviceCache = persist.read(DEVICE_CACHE_FILE, {}) || {};
       // Opportunistically seed the cache for every speaker Spotify can see right
       // now (not just the leader). Future plays can wake any of them without
       // having to be the active zone first.
       const cacheDirty = seedDeviceCache(deviceCache, seen, state.players);
-      const playerName = (pid) => state.players.find((p) => p.pid === pid)?.name || pid;
+      const playerName = (pid) => playerByPid.get(String(pid))?.name || pid;
       if (!leaderPid) {
         // Try cached IDs in active-pid order — first match wins. This is the
         // wake path: even if Spotify doesn't currently see the speaker, it
@@ -423,7 +479,7 @@ export function createApp({ heos, spotify, state, avr = denonAvr, persist = { re
       }
 
       const wantedNames = () => pids
-        .map((p) => state.players.find((pl) => pl.pid === p)?.name?.trim())
+        .map((p) => playerByPid.get(String(p))?.name?.trim())
         .filter(Boolean)
         .join(', ');
       const seenSuffix = () => (seen.length
@@ -494,70 +550,123 @@ export function createApp({ heos, spotify, state, avr = denonAvr, persist = { re
         }),
       );
 
-      // One end-to-end play attempt: group with this leader in front, transfer
-      // Spotify Connect to it, restore pre-tap volumes, then start the URI.
-      // Factored out so the stale-cache recovery path below can retry with a
-      // freshly-resolved leader/device_id without duplicating the sequence.
+      // Denon AVR nudge. HEOS-enabled Denon/Marantz receivers sometimes wake
+      // to Zone 2 when they receive Spotify Connect audio, leaving the Main
+      // Zone speaker terminals silent. The HEOS CLI has no zone-select
+      // primitive; the classic Denon control protocol on port 23 does (ZMON
+      // = Main Zone On). Fired best-effort in the background, once per
+      // request, as soon as the group is in place — so the AVR is switching
+      // zones while Spotify is still starting the stream rather than after.
+      // Errors logged, never surfaced.
+      let avrNudged = false;
+      const nudgeAvrs = () => {
+        if (avrNudged) return;
+        avrNudged = true;
+        const avrNames = getAvrSpeakers();
+        if (!avrNames.size) return;
+        for (const pid of pids) {
+          const player = playerByPid.get(String(pid));
+          if (!player?.ip) continue;
+          if (!avrNames.has((player.name || '').trim().toLowerCase())) continue;
+          Promise.resolve()
+            .then(() => avr.sendCommand(player.ip, 'ZMON'))
+            .catch((e) => console.warn(`[avr] ZMON to ${player.name} (${player.ip}) failed:`, e.message));
+        }
+      };
+
+      // One end-to-end play attempt: group with this leader in front, point
+      // Spotify Connect at it, restore pre-tap volumes, start the URI.
+      // Factored out so the recovery paths below can retry with a freshly-
+      // resolved leader/device_id without duplicating the sequence.
       // force:true on applyGroup — a redundant setGroup is much cheaper
       // (~150-300ms) than a silent half-broken playback when HEOS's group
       // state matches our pid-set but has a different leader (Spotify
-      // Connect audio then routes to a slave's endpoint, no mirror).
+      // Connect audio then routes to a slave's endpoint, no mirror). The
+      // client skips it when it applied this exact group moments ago.
       // Leader of the most recent attempt — the rollback must ungroup whatever
       // the last attempt actually grouped around, not the first-choice leader.
       let lastAttemptLeader = leaderPid;
+      const transfer = async (deviceId, play) => {
+        try {
+          await spotify.transferPlayback(deviceId, play);
+        } catch (e) {
+          e.stage = 'transfer';
+          throw e;
+        }
+      };
       const attemptPlay = async (attemptLeaderPid, attemptDeviceId, isWake) => {
         lastAttemptLeader = attemptLeaderPid;
         const attemptOrdered = [attemptLeaderPid, ...pids.filter((p) => p !== attemptLeaderPid)];
         await h.applyGroup(attemptOrdered, { force: true });
-        // transferPlayback with play=true on the wake path so Spotify wakes
-        // the Connect daemon AND starts playback in one round trip. On the
-        // live path we keep play=false and follow with an explicit play()
-        // so the URI is honored (transfer alone resumes the previous queue).
+        nudgeAvrs();
+
+        if (!isWake) {
+          // Live path: Spotify already lists the device, so a single
+          // PUT /me/player/play?device_id=… both moves the session there and
+          // starts the URI — one round-trip instead of transfer + play.
+          // The volume restore runs alongside (HEOS LAN set_volume lands well
+          // before Spotify has buffered audio) instead of in front of it.
+          restoreVolumes('pre-play');
+          try {
+            await spotify.play(attemptDeviceId, playArgs);
+            return;
+          } catch (e) {
+            // Some Connect daemons only accept a targeted play once they're
+            // the active device. On a device-not-ready error, fall back to the
+            // explicit transfer → play sequence once; anything else surfaces.
+            if (e.message === REAUTH_SENTINEL || !DEVICE_WAKING_RE.test(e.message)) {
+              e.stage = 'play';
+              throw e;
+            }
+          }
+          await transfer(attemptDeviceId, false);
+          try {
+            await spotify.play(attemptDeviceId, playArgs);
+          } catch (e) {
+            e.stage = 'play';
+            throw e;
+          }
+          return;
+        }
+
+        // Wake path: transferPlayback with play=true so Spotify wakes the
+        // Connect daemon AND starts playback in one round trip; the explicit
+        // play() below then makes sure the requested URI is what plays.
         try {
-          await spotify.transferPlayback(attemptDeviceId, isWake);
+          await transfer(attemptDeviceId, true);
         } catch (transferErr) {
           // Idle Connect daemons sometimes need a second poke. The first
           // transfer kicks the daemon awake; the second succeeds. Skip the
           // retry on "Device not found" — that's the cache-prune signal that
           // the device id is genuinely stale, not a transient wake-up race.
-          const isStale = DEVICE_UNKNOWN_RE.test(transferErr.message);
-          if (!isWake || isStale || transferErr.message === REAUTH_SENTINEL) {
-            transferErr.stage = 'transfer';
+          if (DEVICE_UNKNOWN_RE.test(transferErr.message) || transferErr.message === REAUTH_SENTINEL) {
             throw transferErr;
           }
-          try {
-            await new Promise((r) => setTimeout(r, 1000));
-            await spotify.transferPlayback(attemptDeviceId, isWake);
-          } catch (retryErr) {
-            retryErr.stage = 'transfer';
-            throw retryErr;
-          }
+          await new Promise((r) => setTimeout(r, 1000));
+          await transfer(attemptDeviceId, true);
         }
-        // Pre-emptive volume restore. By this point HEOS has likely reset
-        // the leader's volume on the Connect wake (transferPlayback above).
-        // Setting NOW means audio starts at the user's level instead of
-        // HEOS's ~80 default — no audible blast even on the slowest UI
-        // poll cadence. The post-play restore (after res.json) is still
-        // wired as a safety net for slow wakes that reset AFTER this point.
-        await restoreVolumes('pre-play');
+        // HEOS resets the leader's volume when it wakes via Connect, which
+        // the transfer above just triggered. Restore now — alongside the play
+        // ladder, not ahead of it — so audio starts at the user's level. The
+        // post-play restores (after res.json) cover slow wakes that reset
+        // later than this.
+        restoreVolumes('pre-play');
         // A Connect daemon that just woke from cold needs a beat before
         // Spotify will accept it as the playback target — PUT /me/player/play
         // answers 404 NO_ACTIVE_DEVICE (or 403 Restriction violated) in that
         // window even though the device_id is perfectly good. Retry through a
-        // short ladder rather than failing the tap. Only on the wake path:
-        // on the live path Spotify already lists the device, so the same error
-        // means something genuinely wrong and should surface immediately.
+        // short ladder rather than failing the tap.
         //
         // Worst case adds ~2.8s, well inside the client's 20s /api/play
         // timeout (web/src/api.js).
         let lastPlayErr = null;
-        for (const delay of isWake ? PLAY_WAKE_RETRY_DELAYS_MS : [0]) {
+        for (const delay of PLAY_WAKE_RETRY_DELAYS_MS) {
           if (delay) await new Promise((r) => setTimeout(r, delay));
           try {
             await spotify.play(attemptDeviceId, playArgs);
             return;
           } catch (e) {
-            if (!isWake || !DEVICE_WAKING_RE.test(e.message)) {
+            if (!DEVICE_WAKING_RE.test(e.message)) {
               e.stage = 'play';
               throw e;
             }
@@ -595,23 +704,36 @@ export function createApp({ heos, spotify, state, avr = denonAvr, persist = { re
         const wakeNeverCameUp = via === 'spotify-connect-wake' &&
           playErr.stage === 'play' &&
           DEVICE_WAKING_RE.test(playErr.message);
+        // Live-path equivalent: the device was in the (possibly seconds-old)
+        // list, but Spotify says it's gone — it went to sleep or re-registered.
+        // Nothing to prune; re-resolve against a fresh list, or wake it.
+        const liveGone = via === 'spotify-connect-live' && DEVICE_UNKNOWN_RE.test(playErr.message);
         let recovered = false;
-        if (stale) {
-          const stalePid = leaderPid;
-          console.warn(`[heos] pruning stale Spotify device id for ${playerName(stalePid)}:`, playErr.message);
-          updateDeviceCache(persist, (c) => { delete c[stalePid]; });
-          // Sync the local cache view so the next-candidate lookup and the
-          // success-path write don't resurrect the stale entry.
-          delete deviceCache[stalePid];
+        if (stale || liveGone) {
+          const failedPid = leaderPid;
+          const failedId = resolvedDeviceId;
+          if (stale) {
+            console.warn(`[heos] pruning stale Spotify device id for ${playerName(failedPid)}:`, playErr.message);
+            updateDeviceCache(persist, (c) => { delete c[failedPid]; });
+            // Sync the local cache view so the next-candidate lookup and the
+            // success-path write don't resurrect the stale entry.
+            delete deviceCache[failedPid];
+          } else {
+            console.warn(`[heos] ${playerName(failedPid)} dropped off Spotify mid-play, re-resolving:`, playErr.message);
+          }
 
           let freshDevices = [];
           try { freshDevices = await spotify.getDevices(); }
           catch { /* empty list falls through to the next cached candidate */ }
-          const freshMatch = findMatchingDevice(freshDevices, pids, state.players);
-          // Prefer a speaker Spotify sees right now; otherwise wake the next
-          // active speaker that has a cached id (a zone whose first speaker
-          // was swapped can still wake through its second).
-          const nextCached = pids.find((p) => p !== stalePid && deviceCache[p]);
+          const freshMatch = findMatchingDevice(
+            freshDevices.filter((d) => d?.id !== failedId), pids, state.players, deviceCache,
+          );
+          // Prefer a speaker Spotify sees right now; otherwise wake an active
+          // speaker that has a cached id (a zone whose first speaker was
+          // swapped can still wake through its second).
+          // Never re-target the id that just failed (for a stale entry it's
+          // already pruned; for a live failure it was already tried).
+          const nextCached = pids.find((p) => deviceCache[p] && deviceCache[p] !== failedId);
           const retry = freshMatch?.device?.id
             ? { pid: freshMatch.leaderPid, id: freshMatch.device.id, name: freshMatch.device.name, wake: false }
             : nextCached
@@ -666,59 +788,43 @@ export function createApp({ heos, spotify, state, avr = denonAvr, persist = { re
         }
       }
 
-      // Cache the deviceId for this pid so future "speaker is asleep" cases
-      // can wake it without the wife touching her phone. Always update on
-      // success so the most recent ID wins (handles speaker hardware swaps).
-      updateDeviceCache(persist, (c) => {
-        seedDeviceCache(c, seen, state.players);
-        c[leaderPid] = resolvedDeviceId;
-      });
-
-      // Log to recents only on success. Dedup by uri so replays don't cascade
-      // a row of identical tiles to the top.
+      lastLeaderPid = leaderPid;
+      // Recents + Often update in memory (and broadcast) before we answer;
+      // the disk writes happen after the response so a slow SD card never
+      // sits on the play tap.
+      let nextRecents = null;
+      let recentEntry = null;
       if (label) {
-        const now = Date.now();
+        // Dedup by uri so replays don't cascade a row of identical tiles.
         // Defense-in-depth: only persist `art` if it's an https URL (or empty).
         // The hydration filter already enforces this on read, but mirroring the
         // check here means a malformed in-session value can't reach <img src>
         // via the WS broadcast before the next restart.
         const safeArt = isSafeArt(art) ? art : '';
-        const recentEntry = { uri, label, sublabel: sublabel || '', art: safeArt, badge: badge || '', ts: now };
-        const next = [
-          recentEntry,
-          ...state.recents.filter((r) => r.uri !== uri),
-        ].slice(0, RECENTS_CAP);
-        state.setRecents(next);
-        try { persist.write(RECENTS_FILE, next); }
-        catch (e) { console.warn('[heos] recents persist failed:', e.message); }
-
+        recentEntry = { uri, label, sublabel: sublabel || '', art: safeArt, badge: badge || '', ts: Date.now() };
+        nextRecents = [recentEntry, ...state.recents.filter((r) => r.uri !== uri)].slice(0, RECENTS_CAP);
+        state.setRecents(nextRecents);
         // Append-only log: every play counts, even replays. Used to derive the
         // Often row.
         playLog = [...playLog, recentEntry].slice(-PLAY_LOG_CAP);
-        state.setFrequent(computeFrequent(playLog, next));
-        try { persist.write(PLAY_LOG_FILE, playLog); }
-        catch (e) { console.warn('[heos] play log persist failed:', e.message); }
+        state.setFrequent(computeFrequent(playLog, nextRecents));
       }
       res.json({ ok: true, via, device: resolvedDeviceName, device_id: resolvedDeviceId });
 
-      // Denon AVR nudge. HEOS-enabled Denon/Marantz receivers sometimes wake
-      // to Zone 2 when they receive Spotify Connect audio, leaving the Main
-      // Zone speaker terminals silent. The HEOS CLI has no zone-select
-      // primitive; the classic Denon control protocol on port 23 does (ZMON
-      // = Main Zone On). Fire best-effort in the background for every active
-      // pid whose speaker is configured as an AVR in zones.json, using the
-      // IP the HEOS discovery already handed us. Errors logged, never
-      // surfaced — this is a corrective nudge on top of a successful play.
-      const avrNames = getAvrSpeakers();
-      if (avrNames.size) {
-        for (const pid of pids) {
-          const player = state.players.find((p) => String(p.pid) === String(pid));
-          if (!player?.ip) continue;
-          if (!avrNames.has((player.name || '').trim().toLowerCase())) continue;
-          Promise.resolve(avr.sendCommand(player.ip, 'ZMON')).catch((e) => {
-            console.warn(`[avr] ZMON to ${player.name} (${player.ip}) failed:`, e.message);
-          });
-        }
+      // Cache the deviceId for this pid so future "speaker is asleep" cases
+      // can wake it without the wife touching her phone. Always update on
+      // success so the most recent ID wins (handles speaker hardware swaps).
+      const successPid = leaderPid;
+      const successId = resolvedDeviceId;
+      updateDeviceCache(persist, (c) => {
+        seedDeviceCache(c, seen, state.players);
+        c[successPid] = successId;
+      });
+      if (nextRecents) {
+        try { persist.write(RECENTS_FILE, nextRecents); }
+        catch (e) { console.warn('[heos] recents persist failed:', e.message); }
+        try { persist.write(PLAY_LOG_FILE, playLog); }
+        catch (e) { console.warn('[heos] play log persist failed:', e.message); }
       }
 
       // Background volume restore. HEOS resets the leader's volume on Spotify
@@ -769,20 +875,45 @@ export function createApp({ heos, spotify, state, avr = denonAvr, persist = { re
   //
   // Concurrent polls (several tablets on the same 5s cadence) share one
   // in-flight Spotify round-trip instead of each making their own.
+  //
+  // Only the very first poll waits on the queue (there's nothing cached to
+  // show). After that, a refresh runs in the background: the poll right after
+  // a play or skip — the one that flips the UI to the new track — used to sit
+  // behind a second sequential Spotify call. Until the refresh lands, the
+  // stale queue is advanced past the now-playing track, so queue[0] is still
+  // the right "next" (or empty if the stale queue doesn't contain it).
   let cachedQueue = [];
   let cachedQueueAt = 0;
   let lastTrackId = null;
   let playbackInflight = null;
+  let queueInflight = null;
   const QUEUE_CACHE_MS = 30_000;
+  const refreshQueue = () => {
+    queueInflight ??= (async () => {
+      try { cachedQueue = (await spotify.getQueue()) || []; }
+      catch { /* keep prior cache; transient errors must not break the poll */ }
+      finally {
+        cachedQueueAt = Date.now();
+        queueInflight = null;
+      }
+    })();
+    return queueInflight;
+  };
   const fetchPlayback = async () => {
     const pb = await spotify.getPlayback();
     const trackChanged = !!pb?.track_id && pb.track_id !== lastTrackId;
     const stale = Date.now() - cachedQueueAt > QUEUE_CACHE_MS;
     if (pb?.track_id) lastTrackId = pb.track_id;
     if (spotify.getQueue && (trackChanged || stale)) {
-      try { cachedQueue = (await spotify.getQueue()) || []; }
-      catch { /* keep prior cache; transient errors must not break the poll */ }
-      cachedQueueAt = Date.now();
+      if (!cachedQueueAt) {
+        await refreshQueue();
+      } else {
+        refreshQueue();
+        if (trackChanged) {
+          const idx = cachedQueue.findIndex((q) => q?.uri === `spotify:track:${pb.track_id}`);
+          cachedQueue = idx >= 0 ? cachedQueue.slice(idx + 1) : [];
+        }
+      }
     }
     return { ok: true, playback: pb, queue: cachedQueue };
   };
@@ -825,7 +956,7 @@ export function createApp({ heos, spotify, state, avr = denonAvr, persist = { re
         // partial success so the UI can warn instead of toasting "Stopped".
         let heosPauseFailed = false;
         if (pids.length) {
-          try { await getH().setPlayState(pids[0], 'pause'); }
+          try { await getH().setPlayState(leaderPid(), 'pause'); }
           catch (e) {
             heosPauseFailed = true;
             console.warn('[stop-all] HEOS pause failed:', e.message);
@@ -834,6 +965,7 @@ export function createApp({ heos, spotify, state, avr = denonAvr, persist = { re
         // Spotify pause is fire-and-forget — "no active device" is fine.
         try { await spotify.pauseActive(); } catch {}
         state.setActiveZones([]);
+        lastLeaderPid = null;
         if (heosPauseFailed) {
           res.json({ ok: true, partial: true, warning: 'HEOS pause failed — speakers may still be playing' });
         } else {
@@ -872,7 +1004,7 @@ export function createApp({ heos, spotify, state, avr = denonAvr, persist = { re
         await spotify.setRepeat(value);
         return res.json({ ok: true });
       }
-      const pid = state.activePids[0];
+      const pid = leaderPid();
       if (!pid) return res.status(400).json({ error: 'No active zones' });
       const h = getH();
       if (action === 'pause') await h.setPlayState(pid, 'pause');
@@ -1174,7 +1306,7 @@ export async function refreshDeviceCache({
 
 // Hydrate state from a freshly-connected HEOS client and subscribe to its events.
 // Used by the bootstrap; pulled out so tests can drive it with a fake heos.
-export async function initHeosState({ heos, state, log = console, playerCacheGraceMs = 30_000 }) {
+export async function initHeosState({ heos, state, log = console, playerCacheGraceMs = 30_000, onPlayersAdded }) {
   // Grace-window cache: HEOS occasionally reports a speaker missing for a few
   // seconds and then it's back. Without smoothing, those blips silently shrink
   // the user's zone (e.g. Porch suddenly becomes a 1-speaker zone mid-song).
@@ -1223,11 +1355,31 @@ export async function initHeosState({ heos, state, log = console, playerCacheGra
     }));
   };
   await sync();
-  wireHeosEvents({ heos, state, log, playerCache });
+  wireHeosEvents({ heos, state, log, playerCache, onPlayersAdded });
   return { resync: sync };
 }
 
-export function wireHeosEvents({ heos, state, log = console, playerCache }) {
+// Run `fn` single-flight with one trailing re-run: calls that arrive while it's
+// in flight collapse into a single follow-up run that starts after it settles
+// (so the last event of a burst is always reflected). Every caller's promise
+// settles when the run that covers it does.
+function coalesce(fn) {
+  let inflight = null;
+  let dirty = false;
+  return function run() {
+    if (inflight) { dirty = true; return inflight; }
+    inflight = (async () => {
+      try {
+        do { dirty = false; await fn(); } while (dirty);
+      } finally {
+        inflight = null;
+      }
+    })();
+    return inflight;
+  };
+}
+
+export function wireHeosEvents({ heos, state, log = console, playerCache, onPlayersAdded }) {
   // Idempotent: drop any prior 'event' listener so a re-subscribe (e.g. an
   // initHeosState retry after a partial-success failure) can't stack handlers
   // that all fire on every HEOS event. Today only one wireHeosEvents call
@@ -1235,28 +1387,56 @@ export function wireHeosEvents({ heos, state, log = console, playerCache }) {
   // Optional-chain because some test mocks pass a plain object without the
   // EventEmitter surface (only `on` matters for them).
   heos.removeAllListeners?.('event');
+
+  // HEOS fires these in bursts: players_changed several times while the mesh
+  // re-forms, and player_now_playing_changed once per group member on every
+  // track change. Each used to trigger its own round-trips, piling commands
+  // into HEOS's queue right when a regroup is most likely (more EID13 risk).
+  // Coalesced: one in-flight fetch plus at most one trailing re-run.
+  const syncPlayers = coalesce(async () => {
+    const players = await heos.getPlayers();
+    const normalized = players.map((p) => ({ pid: String(p.pid), name: p.name, model: p.model, ip: p.ip }));
+    const before = new Set(state.players.map((p) => String(p.pid)));
+    // Route through the grace-window cache so a brief dropout doesn't
+    // silently shrink the user's zone. Falls back to plain normalize if
+    // the cache wasn't wired (older callers / tests).
+    const effective = playerCache ? playerCache.apply(normalized) : normalized;
+    state.setPlayers(effective);
+    state.setZones(resolveZones(effective, log));
+    // A speaker that just (re)joined is the moment its Spotify Connect id is
+    // most worth capturing — let the bootstrap schedule a device-cache refresh.
+    const added = normalized.filter((p) => !before.has(p.pid)).map((p) => p.pid);
+    if (added.length && onPlayersAdded) {
+      try { onPlayersAdded(added); } catch (e) { log.warn?.('[heos] onPlayersAdded failed:', e.message); }
+    }
+  });
+  const nowPlayingSyncs = new Map(); // pid → coalesced fetcher
+  const syncNowPlaying = (pid) => {
+    let run = nowPlayingSyncs.get(pid);
+    if (!run) {
+      // Fetch play state alongside the new media so the play/pause button
+      // doesn't flash to "Play" between this event and the next state event.
+      run = coalesce(async () => {
+        const [np, ps] = await Promise.all([
+          heos.getNowPlaying(pid),
+          heos.getPlayState(pid).catch(() => null),
+        ]);
+        if (np) state.setNowPlaying(pid, ps ? { ...np, state: ps } : np);
+      });
+      nowPlayingSyncs.set(pid, run);
+    }
+    return run();
+  };
+
   const handler = async (frame) => {
     const cmd = frame.heos.command;
     const msg = frame.heos.message || '';
     const params = Object.fromEntries(new URLSearchParams(msg));
     try {
       if (cmd === 'event/players_changed') {
-        const players = await heos.getPlayers();
-        const normalized = players.map((p) => ({ pid: String(p.pid), name: p.name, model: p.model, ip: p.ip }));
-        // Route through the grace-window cache so a brief dropout doesn't
-        // silently shrink the user's zone. Falls back to plain normalize if
-        // the cache wasn't wired (older callers / tests).
-        const effective = playerCache ? playerCache.apply(normalized) : normalized;
-        state.setPlayers(effective);
-        state.setZones(resolveZones(effective, log));
+        await syncPlayers();
       } else if (cmd === 'event/player_now_playing_changed' && params.pid) {
-        // Fetch play state alongside the new media so the play/pause button
-        // doesn't flash to "Play" between this event and the next state event.
-        const [np, ps] = await Promise.all([
-          heos.getNowPlaying(params.pid),
-          heos.getPlayState(params.pid).catch(() => null),
-        ]);
-        if (np) state.setNowPlaying(params.pid, ps ? { ...np, state: ps } : np);
+        await syncNowPlaying(params.pid);
       } else if (cmd === 'event/player_state_changed' && params.pid) {
         // The event carries the new state; only fetch media if we have none.
         const known = state.nowPlayingByPid[params.pid];

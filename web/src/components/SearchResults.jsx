@@ -52,7 +52,7 @@ export default function SearchResults({ onPlay, onError }) {
       } finally {
         if (!ctrl.signal.aborted) setBusy(false);
       }
-    }, 300);
+    }, 250);
     return () => clearTimeout(debounce.current);
   }, [q]);
 

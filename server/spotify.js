@@ -46,7 +46,7 @@ function saveTokens(tokens) {
   // (which loadTokens would read as "not connected" → OAuth via SSH tunnel).
   // Refresh tokens are bearer credentials; create the file owner-only.
   const tmp = `${TOKEN_FILE}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(tokens, null, 2), { mode: 0o600 });
+  fs.writeFileSync(tmp, JSON.stringify(tokens), { mode: 0o600 });
   // writeFileSync's mode only applies on create; tighten a leftover tmp too.
   try { fs.chmodSync(tmp, 0o600); }
   catch (e) { console.warn('[spotify] token chmod failed:', e.message); }
@@ -238,6 +238,25 @@ async function accessToken({ force = false } = {}) {
 
 export const _accessTokenForDebug = () => accessToken();
 
+// Proactive refresh. accessToken() only refreshes once the token has already
+// expired, so the first Spotify call after expiry — very often a play tap —
+// paid a full token round-trip (~300ms on the Pi) before it could start. The
+// bootstrap calls this from its 60s background tick, so the token is renewed
+// a few minutes early and a user-facing request never waits on a refresh.
+// Silent on failure: the lazy path in accessToken() still owns error surfacing.
+const PROACTIVE_REFRESH_WINDOW_MS = 5 * 60 * 1000;
+export async function refreshIfExpiringSoon(windowMs = PROACTIVE_REFRESH_WINDOW_MS) {
+  const tokens = loadTokens();
+  if (!tokens?.refresh_token) return false;
+  if (Date.now() < tokens.expires_at - windowMs) return false;
+  try {
+    await refresh();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const SPOTIFY_RETRY_DELAY_MS = 500;
 // Cap concurrent fetches to Spotify so a burst of taps (e.g. rapid zone
 // toggles + plays) can't fan out enough requests to trip the per-user rate
@@ -346,18 +365,99 @@ async function apiInner(pathAndQuery, init = {}) {
 // official enum so a typo or attacker-controlled value can't make the upstream
 // 4xx and bubble back as our error.
 const VALID_SEARCH_TYPES = new Set(['track', 'playlist', 'album', 'artist', 'show', 'episode']);
-/** @param {string} query @param {string[]} types - filtered against Spotify's enum. @returns {Promise<object>} raw search payload. */
+// Results per type. The UI shows ~8 rows before scrolling, and Spotify's raw
+// default (20/type, every field) made a 3-type search ~200KB of JSON relayed
+// to a tablet over Wi-Fi. 10/type plus the field trim below keeps it a few KB.
+const SEARCH_LIMIT = 10;
+// Short-lived cache for repeat queries (backspacing, re-typing the same
+// search, two tablets searching the same thing). Keyed on the exact query +
+// types; Map insertion order doubles as LRU order.
+const SEARCH_CACHE_TTL_MS = 30_000;
+const SEARCH_CACHE_CAP = 50;
+const searchCache = new Map(); // key → { at, value }
+
+const pickImages = (images) => (Array.isArray(images) ? images.filter(Boolean).map((i) => ({ url: i.url })) : []);
+const pickArtists = (artists) => (Array.isArray(artists) ? artists.filter(Boolean).map((a) => ({ name: a.name })) : []);
+// Trim a raw Spotify search payload to the fields the UI renders, keeping the
+// same shape so the client normalizer doesn't care. null items (region-locked,
+// deleted) are preserved as null — the client already filters them.
+function slimSearch(r) {
+  if (!r || typeof r !== 'object') return r;
+  const out = {};
+  if (r.tracks) {
+    out.tracks = { items: (r.tracks.items || []).map((t) => t && ({
+      name: t.name, uri: t.uri, artists: pickArtists(t.artists),
+      album: t.album ? { uri: t.album.uri, name: t.album.name, images: pickImages(t.album.images) } : null,
+    })) };
+  }
+  if (r.playlists) {
+    out.playlists = { items: (r.playlists.items || []).map((p) => p && ({
+      name: p.name, uri: p.uri, images: pickImages(p.images),
+      owner: p.owner ? { display_name: p.owner.display_name } : null,
+    })) };
+  }
+  if (r.albums) {
+    out.albums = { items: (r.albums.items || []).map((a) => a && ({
+      name: a.name, uri: a.uri, images: pickImages(a.images), artists: pickArtists(a.artists),
+    })) };
+  }
+  for (const k of ['artists', 'shows', 'episodes']) if (r[k]) out[k] = r[k];
+  return out;
+}
+
+/** @param {string} query @param {string[]} types - filtered against Spotify's enum. @returns {Promise<object>} search payload, trimmed to the fields the UI renders. */
 export async function search(query, types = ['track']) {
   const filtered = types.filter((t) => VALID_SEARCH_TYPES.has(t));
   if (!filtered.length) throw new Error('search requires at least one valid type');
-  const q = new URLSearchParams({ q: query, type: filtered.join(',') });
-  return api(`/search?${q}`);
+  const key = `${filtered.join(',')}|${query}`;
+  const hit = searchCache.get(key);
+  if (hit && Date.now() - hit.at < SEARCH_CACHE_TTL_MS) {
+    searchCache.delete(key);
+    searchCache.set(key, hit);
+    return hit.value;
+  }
+  const q = new URLSearchParams({ q: query, type: filtered.join(','), limit: String(SEARCH_LIMIT) });
+  const value = slimSearch(await api(`/search?${q}`));
+  searchCache.delete(key);
+  searchCache.set(key, { at: Date.now(), value });
+  while (searchCache.size > SEARCH_CACHE_CAP) searchCache.delete(searchCache.keys().next().value);
+  return value;
 }
 
-/** @returns {Promise<Array<{id:string,name:string,type:string,is_active:boolean}>>} Spotify Connect devices visible to this user. */
-export async function getDevices() {
-  const r = await api('/me/player/devices');
-  return r?.devices || [];
+// Device-list cache. /api/play needs the live Connect device list on every
+// tap, and that round-trip (~200-400ms) sat directly on the critical path.
+// Zone selection prefetches it and the 60s background poll refreshes it, so a
+// play that follows within maxAgeMs reuses a list that's seconds old instead
+// of waiting on Spotify. Concurrent callers share one in-flight request.
+let devicesCache = null; // { at, devices }
+let devicesInflight = null;
+
+/**
+ * @param {{maxAgeMs?: number}} [opts] - accept a cached list at most this old.
+ *   0 (default) always fetches (joining an in-flight fetch if one is running).
+ * @returns {Promise<Array<{id:string,name:string,type:string,is_active:boolean}>>} Spotify Connect devices visible to this user.
+ */
+export async function getDevices({ maxAgeMs = 0 } = {}) {
+  if (maxAgeMs > 0 && devicesCache && Date.now() - devicesCache.at <= maxAgeMs) {
+    return devicesCache.devices;
+  }
+  if (devicesInflight) return devicesInflight;
+  devicesInflight = (async () => {
+    try {
+      const r = await api('/me/player/devices');
+      const devices = r?.devices || [];
+      devicesCache = { at: Date.now(), devices };
+      return devices;
+    } finally {
+      devicesInflight = null;
+    }
+  })();
+  return devicesInflight;
+}
+
+/** @returns {Array|null} the most recently fetched device list (no network), or null. */
+export function peekDevices() {
+  return devicesCache?.devices || null;
 }
 
 /** @param {string} deviceId @param {boolean} play - resume after transfer. */
@@ -461,14 +561,32 @@ export async function getQueue() {
   }));
 }
 
+// trackId → slim track. Track → album is immutable, and replays from Quick
+// Picks are the common case, so a hit skips a Spotify round-trip entirely.
+const TRACK_CACHE_CAP = 200;
+const trackCache = new Map();
+
 /**
  * Look up a single track. Used by /api/play to resolve a track's parent album,
  * so we can play the track inside its album context (offset = track URI). That
  * lets Spotify's account-level Autoplay extend with similar songs after the
  * album finishes — bare `uris: [track]` plays the one track and stops.
  * @param {string} trackId
- * @returns {Promise<object>} Spotify track object including album.uri.
+ * @returns {Promise<{id:string,uri:string,album:{uri:string,name:string}|null}>} slim track (cached).
  */
 export async function getTrack(trackId) {
-  return api(`/tracks/${encodeURIComponent(trackId)}`);
+  const hit = trackCache.get(trackId);
+  if (hit) {
+    trackCache.delete(trackId);
+    trackCache.set(trackId, hit);
+    return hit;
+  }
+  const t = await api(`/tracks/${encodeURIComponent(trackId)}`);
+  // Only what the play handler reads; the full object is ~5KB each.
+  const slim = t ? { id: t.id, uri: t.uri, album: t.album ? { uri: t.album.uri, name: t.album.name } : null } : t;
+  if (slim?.album?.uri) {
+    trackCache.set(trackId, slim);
+    while (trackCache.size > TRACK_CACHE_CAP) trackCache.delete(trackCache.keys().next().value);
+  }
+  return slim;
 }
