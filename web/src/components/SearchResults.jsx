@@ -43,7 +43,8 @@ export default function SearchResults({ onPlay, onError }) {
       inflight.current = ctrl;
       setBusy(true);
       try {
-        const r = await api.search(q.trim(), { signal: ctrl.signal });
+        // Server rejects > 100 chars with a 400; cap instead of toasting on every keystroke.
+        const r = await api.search(q.trim().slice(0, 100), { signal: ctrl.signal });
         if (ctrl.signal.aborted) return;
         setResults({ items: normalizeSpotify(r.results) });
       } catch (e) {

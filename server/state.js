@@ -22,6 +22,10 @@ class State extends EventEmitter {
     // window, computed in app.js on every play. Lives in state so the WS
     // snapshot/change broadcast includes it without a separate channel.
     this.frequent = [];
+    // True once the boot-time per-speaker hydrate (volume / now-playing) has
+    // finished. The UI's first-load auto-select waits for it so it doesn't
+    // lock onto whichever speaker happened to answer first.
+    this.hydrated = false;
   }
 
   // Derived: flat unique pid list across active zones, in zone-config order.
@@ -118,6 +122,13 @@ class State extends EventEmitter {
     this.emit('change', { type: 'recents', recents });
   }
 
+  setHydrated(hydrated) {
+    hydrated = !!hydrated;
+    if (this.hydrated === hydrated) return;
+    this.hydrated = hydrated;
+    this.emit('change', { type: 'hydrated', hydrated });
+  }
+
   setFrequent(frequent) {
     if (sameTileList(this.frequent, frequent)) return;
     this.frequent = frequent;
@@ -136,6 +147,7 @@ class State extends EventEmitter {
       volumes: this.volumes,
       recents: this.recents,
       frequent: this.frequent,
+      hydrated: this.hydrated,
     };
   }
 }

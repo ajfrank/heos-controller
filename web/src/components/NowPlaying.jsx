@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { memo, useEffect, useState } from 'react';
 import { Image, Slider } from '@heroui/react';
 import { AnimatePresence, motion } from 'framer-motion';
 
@@ -37,14 +37,6 @@ export default function NowPlaying({ nowPlaying, onControl, masterVolume, onMast
   function togglePlay() {
     onControl(isPlaying ? 'pause' : 'play');
   }
-  const interpolatedMs = useInterpolatedProgress(playback);
-  // While the seek override is set, show the seeked position as the source of
-  // truth — App.jsx clears it once Spotify reports a poll past the seeked point.
-  // Controlled slider: without tracking the in-progress drag, the thumb stays
-  // pinned to the ticking playback position while the finger moves and only
-  // jumps on release.
-  const [dragMs, setDragMs] = useState(null);
-  const progressMs = dragMs ?? (seekOverride != null ? seekOverride : interpolatedMs);
   const durationMs = playback?.duration_ms ?? 0;
   const showBar = hasTrack && durationMs > 0;
 
@@ -72,15 +64,17 @@ export default function NowPlaying({ nowPlaying, onControl, masterVolume, onMast
     const t = setTimeout(() => setRepeatOpt(null), 6000);
     return () => clearTimeout(t);
   }, [repeatOpt, reportedRepeat]);
-  function toggleShuffle() {
+  // onControl resolves false when the request failed: drop the optimistic
+  // icon right away instead of showing the wrong state for 6s.
+  async function toggleShuffle() {
     const next = !shuffleOn;
     setShuffleOpt(next);
-    onControl('shuffle', next);
+    if ((await onControl('shuffle', next)) === false) setShuffleOpt(null);
   }
-  function cycleRepeat() {
+  async function cycleRepeat() {
     const next = REPEAT_CYCLE[repeatMode] || 'off';
     setRepeatOpt(next);
-    onControl('repeat', next);
+    if ((await onControl('repeat', next)) === false) setRepeatOpt(null);
   }
 
   return (
@@ -130,27 +124,7 @@ export default function NowPlaying({ nowPlaying, onControl, masterVolume, onMast
       </div>
 
       {showBar && (
-        <div className="flex flex-col gap-1.5">
-          <Slider
-            aria-label="Track progress"
-            size="sm"
-            radius="full"
-            minValue={0}
-            maxValue={durationMs}
-            step={1000}
-            value={Math.min(progressMs, durationMs)}
-            onChange={(v) => setDragMs(Array.isArray(v) ? v[0] : v)}
-            onChangeEnd={(v) => {
-              setDragMs(null);
-              onSeek?.(Array.isArray(v) ? v[0] : v);
-            }}
-            classNames={progressSliderClasses}
-          />
-          <div className="flex justify-between text-tiny text-white/50 tabular-nums px-0.5">
-            <span>{fmtTime(progressMs)}</span>
-            <span>{fmtTime(durationMs)}</span>
-          </div>
-        </div>
+        <ProgressRow playback={playback} seekOverride={seekOverride} onSeek={onSeek} />
       )}
 
       {/* Transport row, Apple-Music style: bare icon buttons centered, with a
@@ -330,6 +304,47 @@ function VolumeHighIcon(props) {
     </svg>
   );
 }
+// The progress slider + time labels. Split out and memoized because it
+// re-renders 4×/s while playing (the interpolation tick); inside NowPlaying
+// that tick re-rendered the whole card, art, transport and volume slider too.
+const ProgressRow = memo(function ProgressRow({ playback, seekOverride, onSeek }) {
+  const interpolatedMs = useInterpolatedProgress(playback);
+  // While the seek override is set, show the seeked position as the source of
+  // truth — App.jsx clears it once Spotify reports a poll past the seeked point.
+  // Controlled slider: without tracking the in-progress drag, the thumb stays
+  // pinned to the ticking playback position while the finger moves and only
+  // jumps on release.
+  const [dragMs, setDragMs] = useState(null);
+  const progressMs = dragMs ?? (seekOverride != null ? seekOverride : interpolatedMs);
+  const durationMs = playback?.duration_ms ?? 0;
+  return (
+    <div className="flex flex-col gap-1.5">
+      <Slider
+        aria-label="Track progress"
+        size="sm"
+        radius="full"
+        minValue={0}
+        maxValue={durationMs}
+        step={1000}
+        value={Math.min(progressMs, durationMs)}
+        onChange={(v) => setDragMs(Array.isArray(v) ? v[0] : v)}
+        onChangeEnd={(v) => {
+          setDragMs(null);
+          // Never seek to the very end: Spotify advances the track and the
+          // seek target is never "reached", which held the seek override.
+          const ms = Array.isArray(v) ? v[0] : v;
+          onSeek?.(Math.min(ms, Math.max(0, durationMs - 1000)));
+        }}
+        classNames={progressSliderClasses}
+      />
+      <div className="flex justify-between text-tiny text-white/50 tabular-nums px-0.5">
+        <span>{fmtTime(progressMs)}</span>
+        <span>{fmtTime(durationMs)}</span>
+      </div>
+    </div>
+  );
+});
+
 // Smoothly tick the bar between 5s polls. Anchors to the latest sample's wall
 // time and clamps so we never visually overshoot the duration.
 function useInterpolatedProgress(playback) {

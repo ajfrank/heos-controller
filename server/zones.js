@@ -62,6 +62,15 @@ export function getAvrSpeakers() {
   return cachedAvrSpeakers;
 }
 
+/**
+ * @returns {Set<string>} every zone name in zones.json, resolved or not. Lets
+ * /api/play tell an offline zone (configured, no speakers in HEOS right now)
+ * from a name that was never configured.
+ */
+export function getConfiguredZoneNames() {
+  return new Set(loadConfig().map((z) => z.name));
+}
+
 // Resolve the zones config against the current HEOS player list. Speaker name
 // match is case-insensitive + trimmed. Returns [{ name, pids, missing }, ...]
 // in config order. `missing` lists configured-but-not-found speaker names so

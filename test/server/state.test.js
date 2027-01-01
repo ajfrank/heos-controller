@@ -28,6 +28,7 @@ describe('State', () => {
       volumes: {},
       recents: [],
       frequent: [],
+      hydrated: false,
     });
   });
 
@@ -137,6 +138,7 @@ describe('State', () => {
     s.setActiveZones(['Upstairs']);
     s.setVolume('1', 80);
     s.setNowPlaying('1', { song: 'Hello' });
+    s.setHydrated(true);
     expect(s.snapshot()).toEqual({
       players: [{ pid: '1', name: 'K' }],
       zones: SEED_ZONES,
@@ -148,6 +150,7 @@ describe('State', () => {
       volumes: { 1: 80 },
       recents: [],
       frequent: [],
+      hydrated: true,
     });
   });
 

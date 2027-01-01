@@ -36,6 +36,11 @@ const ws = attachWebSocket(server, { state, spotify });
 // brief speaker-pick on her phone is captured before she next taps Play.
 const DEVICE_CACHE_POLL_MS = 60_000;
 let cachePollTimer = null;
+// Started at listen, not after HEOS init: the token renewal matters for search
+// and the now-playing poll even while speakers are unreachable, and
+// refreshDeviceCache is a no-op until state.players is populated (it never
+// prunes against an empty list). initHeos kicks one extra refresh the moment
+// players are known so the wake-path cache is seeded without waiting a tick.
 function startDeviceCachePoll() {
   if (cachePollTimer) return;
   // Catch on the tick: refreshDeviceCache only wraps getDevices() in a
@@ -100,7 +105,8 @@ async function initHeos() {
     });
     heosEventsWired = true;
   }
-  startDeviceCachePoll();
+  refreshDeviceCache({ spotify, state })
+    .catch((e) => console.warn('[device-cache] post-init refresh failed:', e.message));
   heosInitAttempt = 0;
 }
 function scheduleHeosInit() {
@@ -121,6 +127,7 @@ function scheduleHeosInit() {
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`[server] http://localhost:${PORT}`);
+  startDeviceCachePoll();
   scheduleHeosInit();
 });
 
