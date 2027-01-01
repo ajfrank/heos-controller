@@ -58,6 +58,20 @@ const MAX_CONSECUTIVE_TIMEOUTS = 3;
 // `result=success&message=command under process` frame, then send the real
 // response later. The interim frame must not resolve the waiter.
 const UNDER_PROCESS_RE = /^command under process/i;
+// Application-level heartbeat. TCP keepalive alone can take many minutes to
+// notice a half-open socket (speaker rebooted overnight, DHCP moved it), and
+// until then the first play tap of the morning is the thing that discovers
+// it — by burning an 8s command timeout and failing. A cheap
+// system/heart_beat every 30s finds a dead socket while nobody is waiting,
+// and the existing close → reconnect path replaces it before the next tap.
+const HEARTBEAT_INTERVAL_MS = 30_000;
+const HEARTBEAT_TIMEOUT_MS = 4000;
+// Busy-retry ladder for EID11/EID13 on set_group (see _retryBusy).
+const BUSY_RETRY_DELAYS_MS = [800, 1600, 2800];
+// Monotonic clock for trust windows. The Pi has no RTC: if the wall clock is
+// stepped backwards, `Date.now() - at` goes negative and a window like
+// APPLIED_GROUP_TRUST_MS would trust a stale group indefinitely.
+const mono = () => performance.now();
 
 // Friendly messages for HEOS failure eids. `code` lets callers (the
 // _setGroupWithRetries ladder, the /api routes) branch without string matching.
@@ -179,7 +193,12 @@ class HeosClient extends EventEmitter {
     // group/player change event.
     this._lastApplied = null;
     this._groupSetsInflight = 0;
-    this._ownGroupSettledAt = 0;
+    this._ownGroupSettledAt = -Infinity;
+    // Heartbeat interval (ms) while connected; null disables it. getHeos()
+    // turns it on for the production client. Off by default so unit tests
+    // driving a MockSocket never see unsolicited heart_beat writes.
+    this.heartbeatMs = null;
+    this._heartbeatTimer = null;
   }
 
   /**
@@ -237,6 +256,7 @@ class HeosClient extends EventEmitter {
         this.socket = sock;
         this._consecutiveTimeouts = 0;
         this._everConnected = true;
+        this._startHeartbeat();
         this.emit('connected', this.host);
         resolve();
       };
@@ -259,6 +279,7 @@ class HeosClient extends EventEmitter {
         // drain state that now belongs to its successor.
         if (sock !== this._liveSock) return;
         this.socket = null;
+        this._stopHeartbeat();
         // Group state may change while we can't hear events; stop trusting it.
         this._lastApplied = null;
         // Drain any in-flight commands so callers fail fast instead of hanging
@@ -276,6 +297,26 @@ class HeosClient extends EventEmitter {
 
       sock.connect(HEOS_PORT, this.host);
     });
+  }
+
+  _startHeartbeat() {
+    this._stopHeartbeat();
+    if (!this.heartbeatMs) return;
+    this._heartbeatTimer = setInterval(() => {
+      // Skip while real commands are in flight — they are the probe, and the
+      // consecutive-timeout watchdog covers them. Cancelled entries (timed
+      // out, awaiting a late reply that may never come) don't count, or a
+      // wedged connection would suppress the heartbeat forever.
+      if (!this.socket || this.pending.some((e) => !e.cancelled)) return;
+      this.send('system/heart_beat', {}, { timeoutMs: HEARTBEAT_TIMEOUT_MS, resetOnTimeout: true })
+        .catch(() => { /* timeout → socket reset handled in send() */ });
+    }, this.heartbeatMs);
+    this._heartbeatTimer.unref?.();
+  }
+
+  _stopHeartbeat() {
+    if (this._heartbeatTimer) clearInterval(this._heartbeatTimer);
+    this._heartbeatTimer = null;
   }
 
   _drainPending(reason) {
@@ -410,8 +451,15 @@ class HeosClient extends EventEmitter {
     }
   }
 
-  /** @param {string} command - HEOS command path (e.g., 'player/get_players'). @param {object} params - URL-style params. @returns {Promise<object>} resolved frame. */
-  send(command, params = {}) {
+  /**
+   * @param {string} command - HEOS command path (e.g., 'player/get_players').
+   * @param {object} params - URL-style params.
+   * @param {{timeoutMs?: number, resetOnTimeout?: boolean}} [opts] - per-command
+   *   timeout override; resetOnTimeout tears the socket down on the first
+   *   timeout instead of waiting for MAX_CONSECUTIVE_TIMEOUTS (heartbeat).
+   * @returns {Promise<object>} resolved frame.
+   */
+  send(command, params = {}, { timeoutMs = COMMAND_TIMEOUT_MS, resetOnTimeout = false } = {}) {
     if (!this.socket) return Promise.reject(new Error('HEOS not connected'));
     // HEOS expects URL-style encoding but with commas left raw — encoded `%2C` between pids
     // is rejected by some firmware as a system error. Restore raw commas after encoding.
@@ -439,12 +487,16 @@ class HeosClient extends EventEmitter {
         entry.cancelled = true;
         reject(new Error(`HEOS ${command} timed out`));
         this._consecutiveTimeouts += 1;
-        if (this._consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS && this.socket) {
+        if (resetOnTimeout && this.socket) {
+          console.warn(`[heos] ${command} got no answer in ${timeoutMs}ms — resetting connection`);
+          this._consecutiveTimeouts = 0;
+          this.socket.destroy();
+        } else if (this._consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS && this.socket) {
           console.warn(`[heos] ${this._consecutiveTimeouts} commands timed out in a row — resetting connection`);
           this._consecutiveTimeouts = 0;
           this.socket.destroy();
         }
-      }, COMMAND_TIMEOUT_MS);
+      }, timeoutMs);
     });
   }
 
@@ -506,20 +558,20 @@ class HeosClient extends EventEmitter {
       return await this.send('group/set_group', { pid: pids.join(',') });
     } finally {
       this._groupSetsInflight -= 1;
-      this._ownGroupSettledAt = Date.now();
+      this._ownGroupSettledAt = mono();
     }
   }
 
   _onExternalGroupChange() {
     if (!this._lastApplied) return;
-    const echo = this._groupSetsInflight > 0 || Date.now() - this._ownGroupSettledAt < OWN_GROUP_ECHO_MS;
+    const echo = this._groupSetsInflight > 0 || mono() - this._ownGroupSettledAt < OWN_GROUP_ECHO_MS;
     if (!echo) this._lastApplied = null;
   }
 
   /** @param {string[]} pids @returns {boolean} true if we applied exactly this ordered group recently and nothing has changed since. */
   _isFreshlyApplied(pids) {
     const a = this._lastApplied;
-    return !!a && a.key === pids.map(idStr).join(',') && Date.now() - a.at < APPLIED_GROUP_TRUST_MS;
+    return !!a && a.key === pids.map(idStr).join(',') && mono() - a.at < APPLIED_GROUP_TRUST_MS;
   }
 
   /**
@@ -667,7 +719,7 @@ class HeosClient extends EventEmitter {
    */
   async _setGroupWithRetries(pids, knownGroups) {
     const result = await this._setGroupWithRetriesInner(pids, knownGroups);
-    if (pids.length > 1) this._lastApplied = { key: pids.map(idStr).join(','), at: Date.now() };
+    if (pids.length > 1) this._lastApplied = { key: pids.map(idStr).join(','), at: mono() };
     return result;
   }
 
@@ -680,8 +732,9 @@ class HeosClient extends EventEmitter {
       //   (b) the desired leader is currently a slave in another group, and
       //       HEOS refuses to promote a slave straight to leader of a new
       //       group. Ungroup the leader first to clear (b), then retry. A
-      //       short delay also covers (a). One retry only — if it still
-      //       fails, surface the friendlier message from _onData.
+      //       short delay also covers (a). One EID7 retry only — but if that
+      //       retry comes back busy (EID11/13, common right after a wake) it
+      //       goes through the busy ladder instead of surfacing raw.
       if (e.code === 'EID7') {
         let groups = knownGroups;
         if (!groups) {
@@ -696,55 +749,67 @@ class HeosClient extends EventEmitter {
           try { await this.setGroup([leader]); } catch { /* best-effort */ }
         }
         await new Promise((r) => setTimeout(r, 1500));
-        return this.setGroup(pids);
-      }
-      // eid=13 = "Processing previous command", eid=11 = "System busy" — both
-      // are transient busy signals. The dominant real-world cause is HEOS's
-      // internal Spotify Connect daemon busy with a track auto-advance or
-      // active stream — pure delay-and-retry doesn't help because the daemon
-      // stays busy. The official HEOS app sidesteps this by pausing the
-      // leader before regrouping, then resuming. We do the same on the
-      // first retry: snapshot play state, pause if playing, regroup, resume.
-      // Pause/resume are best-effort; failures don't block the regroup.
-      // If the first pause+retry still fails, fall back to plain delays
-      // (covers the rare case where pause itself errors out).
-      if (e.code === 'EID13' || e.code === 'EID11') {
-        const leader = pids[0];
-        let wasPlaying = false;
         try {
-          const ps = await this.getPlayState(leader);
-          wasPlaying = ps === 'play';
-          if (wasPlaying) {
-            try { await this.setPlayState(leader, 'pause'); }
-            catch (pe) { console.warn('[heos] _doApplyGroup: pre-regroup pause failed:', pe.message); }
-          }
-        } catch (pse) {
-          console.warn('[heos] _doApplyGroup: getPlayState failed:', pse.message);
+          return await this.setGroup(pids);
+        } catch (e2) {
+          if (e2.code === 'EID13' || e2.code === 'EID11') return this._retryBusy(pids, e2);
+          throw e2;
         }
-        let lastErr = e;
-        for (const delay of [800, 1600, 2800]) {
-          await new Promise((r) => setTimeout(r, delay));
-          try {
-            const result = await this.setGroup(pids);
-            if (wasPlaying) {
-              try { await this.setPlayState(leader, 'play'); }
-              catch (re) { console.warn('[heos] _doApplyGroup: post-regroup resume failed:', re.message); }
-            }
-            return result;
-          } catch (e2) {
-            if (e2.code !== 'EID13' && e2.code !== 'EID11') throw e2;
-            lastErr = e2;
-          }
-        }
-        // All retries exhausted. If we paused, try to resume so we don't
-        // leave the user staring at a paused speaker on top of the error.
-        if (wasPlaying) {
-          try { await this.setPlayState(leader, 'play'); } catch { /* best-effort */ }
-        }
-        throw lastErr;
       }
+      if (e.code === 'EID13' || e.code === 'EID11') return this._retryBusy(pids, e);
       throw e;
     }
+  }
+
+  /**
+   * eid=13 = "Processing previous command", eid=11 = "System busy" — both
+   * are transient busy signals. The dominant real-world cause is HEOS's
+   * internal Spotify Connect daemon busy with a track auto-advance or
+   * active stream — pure delay-and-retry doesn't help because the daemon
+   * stays busy. The official HEOS app sidesteps this by pausing the
+   * leader before regrouping, then resuming. We do the same: snapshot play
+   * state, pause if playing, retry with growing delays, resume. Pause/resume
+   * are best-effort; failures don't block the regroup.
+   * @param {string[]} pids
+   * @param {Error} firstErr - the busy error that got us here
+   */
+  async _retryBusy(pids, firstErr) {
+    const leader = pids[0];
+    let wasPlaying = false;
+    try {
+      const ps = await this.getPlayState(leader);
+      wasPlaying = ps === 'play';
+      if (wasPlaying) {
+        try { await this.setPlayState(leader, 'pause'); }
+        catch (pe) { console.warn('[heos] _doApplyGroup: pre-regroup pause failed:', pe.message); }
+      }
+    } catch (pse) {
+      console.warn('[heos] _doApplyGroup: getPlayState failed:', pse.message);
+    }
+    const resume = async (tag) => {
+      if (!wasPlaying) return;
+      try { await this.setPlayState(leader, 'play'); }
+      catch (re) { if (tag) console.warn(`[heos] _doApplyGroup: ${tag} resume failed:`, re.message); }
+    };
+    let lastErr = firstErr;
+    for (const delay of BUSY_RETRY_DELAYS_MS) {
+      await new Promise((r) => setTimeout(r, delay));
+      try {
+        const result = await this.setGroup(pids);
+        await resume('post-regroup');
+        return result;
+      } catch (e2) {
+        if (e2.code !== 'EID13' && e2.code !== 'EID11') {
+          await resume(null);
+          throw e2;
+        }
+        lastErr = e2;
+      }
+    }
+    // All retries exhausted. If we paused, try to resume so we don't
+    // leave the user staring at a paused speaker on top of the error.
+    await resume(null);
+    throw lastErr;
   }
 
 }
@@ -780,6 +845,8 @@ export async function getHeos({ persist = { read: readJson, write: writeJson }, 
     await client.connect(host);
   }
   log.log('[heos] connected');
+  client.heartbeatMs = HEARTBEAT_INTERVAL_MS;
+  client._startHeartbeat();
   if (!pinned) {
     client.rediscover = discover;
     let saved = null;

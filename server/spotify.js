@@ -23,6 +23,13 @@ const SCOPES = [
 // otherwise waits up to 300s for headers, and a hung token refresh would stall
 // every caller sharing it.
 const SPOTIFY_TIMEOUT_MS = 10_000;
+// Playback commands (transfer, play) answer in a few hundred ms when they
+// work. A 10s hang, retried once, would burn more than the client's whole
+// 20s /api/play budget on a single call — so these get a tighter per-attempt
+// cap and the play handler's own deadline decides whether to try again.
+const SPOTIFY_PLAYBACK_TIMEOUT_MS = 6000;
+// Monotonic clock for cache ages (see heos.js: the Pi has no RTC).
+const mono = () => performance.now();
 
 let cached = null; // { access_token, refresh_token, expires_at }
 
@@ -220,7 +227,10 @@ export const REAUTH_SENTINEL = 'SPOTIFY_REAUTH_REQUIRED';
 
 async function accessToken({ force = false } = {}) {
   let tokens = loadTokens();
-  if (!tokens) throw new Error('Spotify not connected — visit /api/spotify/login');
+  // No tokens at all is the same user-facing state as a revoked login: the
+  // UI needs its "connect Spotify" banner, not a misleading downstream error
+  // (e.g. /api/play swallowing it into "your zones aren't visible").
+  if (!tokens) throw new Error(REAUTH_SENTINEL);
   if (force || Date.now() >= tokens.expires_at) {
     try { await refresh(); }
     catch (e) {
@@ -284,19 +294,19 @@ function releaseSlot() {
 // URI twice or transferring to the same device twice is a no-op — so we don't
 // need to discriminate by method. Cap at 1 retry: more would risk piling on
 // during a real Spotify outage.
-async function api(pathAndQuery, init = {}) {
+async function api(pathAndQuery, init = {}, { timeoutMs = SPOTIFY_TIMEOUT_MS } = {}) {
   // Resolve (and if needed refresh) the token BEFORE taking a slot, so callers
   // waiting on a slow refresh don't hold all the slots and starve everyone.
   await accessToken();
   await acquireSlot();
   try {
-    return await apiInner(pathAndQuery, init);
+    return await apiInner(pathAndQuery, init, timeoutMs);
   } finally {
     releaseSlot();
   }
 }
 
-async function apiInner(pathAndQuery, init = {}) {
+async function apiInner(pathAndQuery, init = {}, timeoutMs = SPOTIFY_TIMEOUT_MS) {
   for (let attempt = 0; attempt < 2; attempt++) {
     if (attempt > 0) {
       await new Promise((r) => setTimeout(r, SPOTIFY_RETRY_DELAY_MS));
@@ -306,7 +316,7 @@ async function apiInner(pathAndQuery, init = {}) {
     try {
       res = await fetch(`https://api.spotify.com/v1${pathAndQuery}`, {
         ...init,
-        signal: AbortSignal.timeout(SPOTIFY_TIMEOUT_MS),
+        signal: AbortSignal.timeout(timeoutMs),
         headers: {
           ...(init.headers || {}),
           Authorization: `Bearer ${token}`,
@@ -438,7 +448,7 @@ let devicesInflight = null;
  * @returns {Promise<Array<{id:string,name:string,type:string,is_active:boolean}>>} Spotify Connect devices visible to this user.
  */
 export async function getDevices({ maxAgeMs = 0 } = {}) {
-  if (maxAgeMs > 0 && devicesCache && Date.now() - devicesCache.at <= maxAgeMs) {
+  if (maxAgeMs > 0 && devicesCache && mono() - devicesCache.at <= maxAgeMs) {
     return devicesCache.devices;
   }
   if (devicesInflight) return devicesInflight;
@@ -446,7 +456,7 @@ export async function getDevices({ maxAgeMs = 0 } = {}) {
     try {
       const r = await api('/me/player/devices');
       const devices = r?.devices || [];
-      devicesCache = { at: Date.now(), devices };
+      devicesCache = { at: mono(), devices };
       return devices;
     } finally {
       devicesInflight = null;
@@ -465,7 +475,7 @@ export async function transferPlayback(deviceId, play = true) {
   return api('/me/player', {
     method: 'PUT',
     body: JSON.stringify({ device_ids: [deviceId], play }),
-  });
+  }, { timeoutMs: SPOTIFY_PLAYBACK_TIMEOUT_MS });
 }
 
 /** @param {string} deviceId @param {{contextUri?:string,uris?:string[],offsetUri?:string}} args */
@@ -477,7 +487,7 @@ export async function play(deviceId, { contextUri, uris, offsetUri } = {}) {
   return api(`/me/player/play?device_id=${encodeURIComponent(deviceId)}`, {
     method: 'PUT',
     body: JSON.stringify(body),
-  });
+  }, { timeoutMs: SPOTIFY_PLAYBACK_TIMEOUT_MS });
 }
 
 // Pause the currently-active Spotify session, whichever device owns it. Used

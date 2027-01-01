@@ -54,7 +54,15 @@ export function buildTestApp(overrides = {}) {
   // Tests that need to assert on the ZMON nudge pass their own mock via
   // overrides.avr; the default no-op keeps every other test unaware of it.
   const avr = { sendCommand: vi.fn().mockResolvedValue(undefined), ...overrides.avr };
-  const app = createApp({ heos, spotify, state, avr, persist });
+  // Play-path ladders at 1/20 speed so wake-retry tests don't sit out real
+  // seconds; the 17s budget itself is kept so nothing trips it by accident.
+  // Tests of the budget pass their own overrides.timing.
+  const timing = {
+    wakeRetryDelaysMs: [0, 35, 60, 100, 150, 200],
+    transferRetryDelayMs: 50,
+    ...overrides.timing,
+  };
+  const app = createApp({ heos, spotify, state, avr, persist, timing });
   // Most tests run as if the bootstrap finished. Tests that exercise the
   // readiness gate explicitly pass { ready: false }.
   if (overrides.ready !== false) app.locals.setHeosReady();

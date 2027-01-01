@@ -159,7 +159,7 @@ describe('initHeosState audit-12 fixes', () => {
   it('player_state_changed patches known media without a HEOS round-trip', async () => {
     const heos = fakeHeos();
     const state = new State();
-    await initHeosState({ heos, state, log: { warn: () => {} } });
+    await (await initHeosState({ heos, state, log: { warn: () => {} } })).hydration;
     heos.getNowPlaying.mockClear();
     await heos.listeners.event({ heos: { command: 'event/player_state_changed', message: 'pid=1&state=pause' } });
     expect(heos.getNowPlaying).not.toHaveBeenCalled();

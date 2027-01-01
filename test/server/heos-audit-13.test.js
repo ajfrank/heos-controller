@@ -39,7 +39,7 @@ let _resetHeosSingleton;
 let netModule;
 
 beforeEach(async () => {
-  vi.useFakeTimers();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'setImmediate', 'clearImmediate', 'Date', 'performance'] });
   ({ HeosClient, getHeos, _resetHeosSingleton } = await import('../../server/heos.js'));
   netModule = await import('node:net');
   netModule.__sockets.length = 0;

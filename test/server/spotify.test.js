@@ -553,3 +553,9 @@ describe('refreshIfExpiringSoon', () => {
     await expect(spotify.refreshIfExpiringSoon()).resolves.toBe(false);
   });
 });
+
+describe('audit #14', () => {
+  it('no tokens on disk surfaces as the reauth sentinel (not a plain error)', async () => {
+    await expect(spotify.getDevices()).rejects.toThrow(spotify.REAUTH_SENTINEL);
+  });
+});

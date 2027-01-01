@@ -32,8 +32,9 @@ describe('initHeosState', () => {
   it('seeds players, volumes, and per-pid nowPlaying from HEOS', async () => {
     const heos = fakeHeos();
     const state = new State();
-    await initHeosState({ heos, state, log: { warn: () => {} } });
+    const { hydration } = await initHeosState({ heos, state, log: { warn: () => {} } });
     expect(state.players.map((p) => p.pid)).toEqual(['1', '2', '3']);
+    await hydration;
     expect(state.volumes).toMatchObject({ 1: 50, 2: 50, 3: 50 });
     // F5: every hydrated player gets its own nowPlaying entry — no longer a
     // last-write-wins single field.
@@ -48,7 +49,7 @@ describe('initHeosState', () => {
     const heos = fakeHeos({ getVolumeDelay: 40 });
     const state = new State();
     const start = Date.now();
-    await initHeosState({ heos, state, log: { warn: () => {} } });
+    await (await initHeosState({ heos, state, log: { warn: () => {} } })).hydration;
     const elapsed = Date.now() - start;
     expect(elapsed).toBeLessThan(120);
     expect(heos.getVolume).toHaveBeenCalledTimes(3);
@@ -59,7 +60,7 @@ describe('initHeosState', () => {
     heos.getVolume.mockImplementationOnce(() => Promise.reject(new Error('boom')));
     const warn = vi.fn();
     const state = new State();
-    await initHeosState({ heos, state, log: { warn } });
+    await (await initHeosState({ heos, state, log: { warn } })).hydration;
     expect(warn).toHaveBeenCalled();
     // The other two players still hydrated.
     expect(Object.keys(state.volumes).length).toBeGreaterThanOrEqual(2);

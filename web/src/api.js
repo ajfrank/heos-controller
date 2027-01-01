@@ -31,7 +31,10 @@ async function jsonFetch(url, init = {}, { timeoutMs = 10_000 } = {}) {
       }
       throw new Error(msg || `${res.status} ${res.statusText}`);
     }
-    return res.json();
+    // await (not a bare return) so the timeout + AbortError translation
+    // below also cover reading the body — otherwise `finally` cleared the
+    // timer first and a stalled body could hang forever.
+    return await res.json();
   } catch (e) {
     if (e.name === 'AbortError') throw new Error('Request timed out');
     throw e;

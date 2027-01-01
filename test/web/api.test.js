@@ -279,3 +279,27 @@ describe('jsonFetch timeout with a caller signal', () => {
     expect(seenSignal.aborted).toBe(true);
   });
 });
+
+describe('audit #14: jsonFetch timeout covers the body read', () => {
+  it('times out when headers arrive but the body stalls', async () => {
+    vi.useFakeTimers();
+    try {
+      fetchMock.mockImplementationOnce((_url, init) => Promise.resolve({
+        ok: true,
+        status: 200,
+        // Stalls until the request's AbortSignal fires, like a real body read.
+        json: () => new Promise((_, reject) => {
+          init.signal.addEventListener('abort', () => {
+            const e = new Error('aborted'); e.name = 'AbortError'; reject(e);
+          });
+        }),
+      }));
+      const p = api.state();
+      const settled = p.then(() => 'resolved', (e) => e.message);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await settled).toBe('Request timed out');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

@@ -34,10 +34,19 @@ export default function App() {
     nowPlaying: null,
     nowPlayingByPid: {},
     volumes: {},
-    spotifyConnected: false,
+    // Tri-state: null until the first snapshot says otherwise, so the
+    // "Spotify isn't connected" banner doesn't flash on every page load.
+    spotifyConnected: null,
     recents: [],
     frequent: [],
+    // Server flips this once every speaker's volume/now-playing has been
+    // fetched at boot; the first-load auto-select waits for it.
+    hydrated: false,
   });
+  // Latest render's snapshot, for async paths (a queued play) that run after
+  // the render that created them.
+  const snapRef = useRef(snap);
+  snapRef.current = snap;
   const [toast, setToast] = useState(null);
   const toastTimer = useRef(null);
   const [banner, setBanner] = useState(null);
@@ -73,6 +82,13 @@ export default function App() {
     // hydrate was redundant — and racing it created a flicker when the two
     // payloads disagreed during a fast reconnect.
     const conn = connectWS((msg) => {
+      // Track the selection the SERVER has confirmed, so a failed zone toggle
+      // rolls back to truth rather than to an earlier optimistic value.
+      if (msg.type === 'snapshot' && Array.isArray(msg.state?.activeZones)) {
+        confirmedZonesRef.current = msg.state.activeZones;
+      } else if (msg.type === 'change' && msg.change?.type === 'activeZones') {
+        confirmedZonesRef.current = msg.change.activeZones;
+      }
       if (msg.type === 'snapshot') {
         // Server's state.snapshot() is the authoritative full picture. Top-level
         // spread overwrites every key (players, zones, nowPlayingByPid, volumes…),
@@ -97,38 +113,53 @@ export default function App() {
   // LATEST request: if tap A fails after tap B was sent (and possibly applied),
   // restoring A's "prior" would wipe B's selection.
   const zonesSeq = useRef(0);
-  async function setActiveZones(zones) {
-    // Capture prior selection so we can roll back the optimistic toggle when
-    // the server rejects it outright (unknown zone, request failed).
-    const prior = snap.activeZones;
+  // Last selection the server confirmed (WS snapshot/change or a successful
+  // POST). Rolling back to the render-time `snap.activeZones` could restore a
+  // selection that itself never succeeded (tap A, tap B, both fail → [A]).
+  const confirmedZonesRef = useRef([]);
+  // Returns true on success. `quiet` suppresses the banner (auto-select).
+  async function setActiveZones(zones, { quiet = false } = {}) {
     const seq = ++zonesSeq.current;
     setSnap((cur) => ({ ...cur, activeZones: zones }));
     try {
       const r = await api.setActive(zones);
+      confirmedZonesRef.current = zones;
       // partial:true means the server kept the selection but HEOS wouldn't
       // pre-group (a speaker still waking, most often). Playback re-applies
       // the group with force anyway, so this is a heads-up, not a failure —
       // a toast, not a banner, and emphatically not a rollback. Rolling back
       // here used to make zones un-selectable on a cold start, which blocked
       // playing anything at all.
-      if (r?.partial) showToast('Speakers still waking — try playing anyway');
+      if (r?.partial && !quiet) showToast('Speakers still waking — try playing anyway');
+      return true;
     } catch (e) {
-      if (seq === zonesSeq.current) setSnap((cur) => ({ ...cur, activeZones: prior }));
+      if (seq === zonesSeq.current) {
+        const confirmed = confirmedZonesRef.current;
+        setSnap((cur) => ({ ...cur, activeZones: confirmed }));
+      }
+      if (quiet) return false;
       // Raw "HEOS X timed out" is technical and unactionable. Translate to
       // something the wife can do something with (try again).
       const msg = /timed out/i.test(e.message)
         ? 'Speakers are slow to respond — please try again.'
         : e.message;
       showBanner(msg, "Couldn't update zones");
+      return false;
     }
   }
 
   // Single-flight guard. A double-tap on a Quick Pick would otherwise fire
   // two /api/play calls; their applyGroup + transferPlayback + play chains
-  // interleave on Spotify and bounce zones around. The "Waking…" toast is
-  // already visible feedback that the first tap registered, so the dropped
-  // re-tap is silent.
-  const playInflight = useRef(false);
+  // interleave on Spotify and bounce zones around. A re-tap of the SAME item
+  // is dropped silently (the "Waking…" toast already shows the first one
+  // registered). A tap on a DIFFERENT item is kept — latest wins — and sent
+  // once the in-flight play settles; dropping it meant picking song B while
+  // song A was still waking silently did nothing.
+  const playInflight = useRef(null); // uri of the in-flight play, or null
+  const pendingPlay = useRef(null);
+  // Bumped by stopEverywhere so a play response that lands after "Stop all"
+  // doesn't toast "Playing" or re-arm overlays.
+  const playGen = useRef(0);
   // Optimistic now-playing overlay so the bottom card flips to the picked
   // item the instant the tap registers, instead of waiting up to ~5s for the
   // next Spotify /me/player poll. Cleared by the effect below once Spotify
@@ -146,11 +177,19 @@ export default function App() {
   // Spotify app to figure out what happened.
   const expectedDevice = useRef(null); // { id, name, deadline }
   async function play(itemBody) {
-    if (playInflight.current) return;
-    if (!snap.activeZones.length) {
+    if (playInflight.current) {
+      if (itemBody?.uri && itemBody.uri !== playInflight.current) {
+        pendingPlay.current = itemBody;
+        showToast('Queued — starting after the current one');
+      }
+      return;
+    }
+    const zones = snapRef.current.activeZones;
+    if (!zones.length) {
       showToast('Select at least one zone first', 'error'); return;
     }
-    playInflight.current = true;
+    playInflight.current = itemBody?.uri || true;
+    const gen = playGen.current;
     if (itemBody?.label) {
       setPickedOptimistic({
         song: itemBody.label,
@@ -184,8 +223,9 @@ export default function App() {
       // Send the selection we're showing. A zone tap and this play tap are
       // separate requests and can reach the server out of order; carrying the
       // zones here means the play always targets what the user sees selected.
-      const r = await api.play({ ...itemBody, zones: snap.activeZones });
+      const r = await api.play({ ...itemBody, zones });
       clearTimeout(wakeHint);
+      if (gen !== playGen.current) return; // "Stop all" landed meanwhile
       showToast('Playing');
       if (r?.device_id) {
         expectedDevice.current = {
@@ -200,11 +240,23 @@ export default function App() {
       burstPoll();
     } catch (e) {
       clearTimeout(wakeHint);
+      if (gen !== playGen.current) return;
+      if (e.message === 'Request timed out') {
+        // The server may still be finishing a slow wake. Don't declare
+        // failure (a re-tap would double-play) — keep the overlay and poll;
+        // if nothing lands, the overlay's own safety timeout clears it.
+        showToast('Still starting — hang on…');
+        burstPoll();
+        return;
+      }
       setPickedOptimistic(null); // play failed — drop the overlay
       setPlayStateOverride(null);
       showToast(e.message, 'error');
     } finally {
-      playInflight.current = false;
+      playInflight.current = null;
+      const next = pendingPlay.current;
+      pendingPlay.current = null;
+      if (next && gen === playGen.current) play(next);
     }
   }
 
@@ -298,8 +350,14 @@ export default function App() {
     } catch (e) {
       // On failure, drop any optimistic override so the next poll shows truth.
       setPlayStateOverride(null);
+      // A rejected skip never changes the song, so the queued title shown by
+      // the 'next' overlay would otherwise sit there for its full 10s.
+      if (action === 'next') setPickedOptimistic(null);
       showToast(e.message, 'error');
+      // Lets callers (NowPlaying's shuffle/repeat) roll back their own optimism.
+      return false;
     }
+    return true;
   }
 
   // Write `levelFor(pid)` into the local volume map for every speaker in a zone.
@@ -330,8 +388,9 @@ export default function App() {
     zoneVolSeq.current.set(zoneName, seq);
     setZoneVolumesLocal(zone, () => level);
     try {
-      await api.setVolume(zoneName, level);
+      const r = await api.setVolume(zoneName, level);
       if (zoneVolSeq.current.get(zoneName) === seq) zoneVolBase.current.delete(zoneName);
+      if (r?.partial) showToast(`Some ${zoneName} speakers didn't take the volume change`, 'error');
     } catch (e) {
       if (zoneVolSeq.current.get(zoneName) !== seq) return;
       const base = zoneVolBase.current.get(zoneName) || {};
@@ -434,7 +493,7 @@ export default function App() {
     burstTimers.current.length = 0;
   }, []);
 
-  const showSpotifyBanner = !snap.spotifyConnected || reauthNeeded;
+  const showSpotifyBanner = snap.spotifyConnected === false || reauthNeeded;
   const pinsCount = usePinsCount();
 
   // F3: source-of-truth playback position from Spotify. The hook polls every
@@ -445,7 +504,8 @@ export default function App() {
   // leader transitioned pause→play — without it, the loop would stay dormant
   // until the tab is hidden+shown.
   const { sample: playback, queue: upNext } = usePlaybackProgress({
-    enabled: snap.spotifyConnected,
+    enabled: !!snap.spotifyConnected,
+    idle: !snap.activeZones.length,
     playStateHint: snap.nowPlaying?.state || '',
     bumpToken: playBumpToken,
     // A successful Spotify call proves the login works again (e.g. after a
@@ -515,8 +575,13 @@ export default function App() {
   // avoiding the edge case where two distinct groups have different content
   // and merging them would mis-target playback.
   const autoSelectedRef = useRef(false);
+  const autoSelectAttempts = useRef(0);
+  const [autoSelectRetry, setAutoSelectRetry] = useState(0);
   useEffect(() => {
-    if (!wsReady || autoSelectedRef.current) return;
+    // Wait for the server's boot hydrate: per-speaker now-playing arrives one
+    // speaker at a time, and acting on the first one locked the selection to
+    // whichever zone happened to answer first.
+    if (!wsReady || !snap.hydrated || autoSelectedRef.current) return;
     if (snap.activeZones.length > 0) {
       autoSelectedRef.current = true; // user/server already has a selection
       return;
@@ -545,9 +610,19 @@ export default function App() {
     }
     if (best.length) {
       autoSelectedRef.current = true;
-      setActiveZones(best);
+      // Quiet: a convenience, not a user action — no banner if it fails.
+      // Retry a couple of times (HEOS may be mid-reconnect → 503) instead of
+      // giving up for the session with nothing selected.
+      setActiveZones(best, { quiet: true }).then((ok) => {
+        if (ok || autoSelectAttempts.current >= 2) return;
+        autoSelectAttempts.current += 1;
+        setTimeout(() => {
+          autoSelectedRef.current = false;
+          setAutoSelectRetry((n) => n + 1);
+        }, 3000);
+      });
     }
-  }, [wsReady, snap.zones, snap.nowPlayingByPid, snap.activeZones]);
+  }, [wsReady, snap.hydrated, snap.zones, snap.nowPlayingByPid, snap.activeZones, autoSelectRetry]);
 
   // Foreign-device auto-recovery. Within 10s of a successful play, if Spotify
   // reports the active device is something other than what we transferred to,
@@ -627,24 +702,27 @@ export default function App() {
   // until either (a) Spotify reports a progress >= the seeked value, or (b) a
   // 6s safety timeout — whichever comes first. NowPlaying merges this in.
   const [seekOverride, setSeekOverride] = useState(null);
+  // Safety timer keyed ONLY on the override. It used to share an effect with
+  // the catch-up check below, whose deps change on every poll — so while
+  // playing, each poll re-armed the 6s timer before it fired, and a seek
+  // Spotify never reached (e.g. dragged to the very end, track advanced)
+  // pinned the bar for the whole next track.
   useEffect(() => {
     if (seekOverride == null) return;
-    if (playback?.progress_ms != null) {
-      // Cleared once Spotify catches up to the optimistic position. Playing:
-      // any sample at/after the target (1s slack). Paused: the position must
-      // land near the target — a pre-seek paused sample sits far away.
-      const elapsed = playback.is_playing ? Date.now() - playback.sampledAt : 0;
-      const pos = playback.progress_ms + elapsed;
-      const caughtUp = playback.is_playing
-        ? pos >= seekOverride - 1000
-        : Math.abs(pos - seekOverride) <= 1500;
-      if (caughtUp) {
-        setSeekOverride(null);
-        return;
-      }
-    }
     const t = setTimeout(() => setSeekOverride(null), 6000);
     return () => clearTimeout(t);
+  }, [seekOverride]);
+  useEffect(() => {
+    if (seekOverride == null || playback?.progress_ms == null) return;
+    // Cleared once Spotify catches up to the optimistic position. Playing:
+    // any sample at/after the target (1s slack). Paused: the position must
+    // land near the target — a pre-seek paused sample sits far away.
+    const elapsed = playback.is_playing ? Date.now() - playback.sampledAt : 0;
+    const pos = playback.progress_ms + elapsed;
+    const caughtUp = playback.is_playing
+      ? pos >= seekOverride - 1000
+      : Math.abs(pos - seekOverride) <= 1500;
+    if (caughtUp) setSeekOverride(null);
   }, [seekOverride, playback?.progress_ms, playback?.sampledAt, playback?.is_playing]);
 
   async function seekTo(ms) {
@@ -661,6 +739,8 @@ export default function App() {
   }
 
   async function stopEverywhere() {
+    playGen.current += 1;
+    pendingPlay.current = null;
     try {
       const r = await api.stopAll();
       // Server clears active zones, so the next snapshot/change reconciles
@@ -700,7 +780,9 @@ export default function App() {
         {showSpotifyBanner && (
           <Card radius="lg" classNames={{ base: 'bg-content2/70 border border-danger/60' }}>
             <CardBody className="flex flex-row items-center justify-between gap-3 p-3">
-              <span>{reauthNeeded ? 'Spotify needs to reconnect.' : "Spotify isn't connected yet."}</span>
+              {/* A never-connected account also answers 401 reauth, so only say
+                  "reconnect" when the server thinks we were connected. */}
+              <span>{reauthNeeded && snap.spotifyConnected !== false ? 'Spotify needs to reconnect.' : "Spotify isn't connected yet."}</span>
               {/* Spotify locks the OAuth callback to 127.0.0.1, so the auth
                   flow only completes when the browser is hitting localhost on
                   the Pi (i.e. via SSH tunnel). On any other host (heos.local,
@@ -710,7 +792,7 @@ export default function App() {
               {(typeof location !== 'undefined' &&
                 (location.hostname === '127.0.0.1' || location.hostname === 'localhost')) ? (
                 <Button as="a" href="/api/spotify/login" color="success" radius="lg" className="bg-[#1db954] text-white font-semibold">
-                  {reauthNeeded ? 'Reconnect' : 'Connect'}
+                  {reauthNeeded && snap.spotifyConnected !== false ? 'Reconnect' : 'Connect'}
                 </Button>
               ) : (
                 <span className="text-tiny text-default-400 max-w-[260px] text-right">
@@ -857,7 +939,29 @@ function readPinsCount() {
 // plus the wall time when it was taken; NowPlaying interpolates from there.
 const POLL_MS = 5000;
 const POLL_NEAR_END_MIN_MS = 800;
-function usePlaybackProgress({ enabled, playStateHint, bumpToken, onOk }) {
+// Nothing selected and nothing playing: nobody is looking at a moving bar, so
+// check far less often. An external start (phone) still shows up within 30s,
+// and selecting a zone or tapping play bumps the loop immediately.
+const POLL_IDLE_MS = 30_000;
+
+// Same track/state as the previous sample? (Used to skip re-rendering the
+// whole app on idle polls that carry no news.)
+function samePausedSample(a, b) {
+  return !!a && !!b && !a.is_playing && !b.is_playing
+    && a.track_id === b.track_id && a.progress_ms === b.progress_ms
+    && a.device_id === b.device_id && a.shuffle_state === b.shuffle_state
+    && a.repeat_state === b.repeat_state && a.song === b.song;
+}
+function sameQueue(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]?.uri !== b[i]?.uri || a[i]?.song !== b[i]?.song) return false;
+  }
+  return true;
+}
+
+function usePlaybackProgress({ enabled, idle = false, playStateHint, bumpToken, onOk }) {
   const [sample, setSample] = useState(null); // { progress_ms, duration_ms, is_playing, song, ..., sampledAt }
   // Up-next queue from Spotify, polled alongside playback. Used by the
   // next-tap optimistic overlay so the title flips instantly to queue[0]
@@ -865,6 +969,9 @@ function usePlaybackProgress({ enabled, playStateHint, bumpToken, onOk }) {
   const [queue, setQueue] = useState([]);
   const onOkRef = useRef(onOk);
   onOkRef.current = onOk;
+  // Ref, not a dep: toggling zones shouldn't tear the loop down.
+  const idleRef = useRef(idle);
+  idleRef.current = idle;
 
   useEffect(() => {
     if (!enabled) return;
@@ -882,8 +989,13 @@ function usePlaybackProgress({ enabled, playStateHint, bumpToken, onOk }) {
         if (cancelled || myGen !== gen) return;
         onOkRef.current?.();
         const pb = r.playback;
-        setSample(pb ? { ...pb, sampledAt: Date.now() } : null);
-        setQueue(Array.isArray(r.queue) ? r.queue : []);
+        setSample((prev) => {
+          if (!pb) return null;
+          if (samePausedSample(prev, pb)) return prev;
+          return { ...pb, sampledAt: Date.now() };
+        });
+        const q = Array.isArray(r.queue) ? r.queue : [];
+        setQueue((prev) => (sameQueue(prev, q) ? prev : q));
         let next;
         if (pb?.is_playing) {
           // Schedule the next poll to land just after the predicted track end.
@@ -897,7 +1009,7 @@ function usePlaybackProgress({ enabled, playStateHint, bumpToken, onOk }) {
           // external resume or autoplay extension (Spotify briefly returns
           // is_playing=false at the album→radio boundary) is picked up. Without
           // this the loop would die forever and the bottom card would freeze.
-          next = POLL_MS * 2;
+          next = idleRef.current ? POLL_IDLE_MS : POLL_MS * 2;
         }
         timer = setTimeout(() => fetchOnce(myGen), next);
       } catch {

@@ -368,7 +368,7 @@ describe('POST /api/play', () => {
     expect(res.body).toMatchObject({ ok: true, via: 'spotify-connect-wake' });
     expect(heos.applyGroup).toHaveBeenCalledWith(['1'], { force: true });
     // Wake path uses play=true to start playback in one round trip.
-    expect(spotify.transferPlayback).toHaveBeenCalledWith('d-bar', true);
+    expect(spotify.transferPlayback).toHaveBeenCalledWith('d-bar', false);
     // Track plays inside its album context with offset, so Spotify's account-
     // level Autoplay extends with similar songs after the album ends.
     expect(spotify.play).toHaveBeenCalledWith('d-bar', {
@@ -477,8 +477,8 @@ describe('POST /api/play', () => {
     expect(res.body.error).not.toMatch(/don't have a cached ID/);
     // Transfer succeeded, so the id is good — it must survive for the next tap.
     expect(store['spotify-devices.json']).toEqual({ '1': 'd-bar' });
-    // Full ladder was walked before giving up.
-    expect(spotify.play).toHaveBeenCalledTimes(3);
+    // Full ladder was walked before giving up (budget allowed every step).
+    expect(spotify.play).toHaveBeenCalledTimes(6);
   });
 
   // The live path has no wake excuse — Spotify already listed the device, so
@@ -528,7 +528,7 @@ describe('POST /api/play', () => {
     // First transfer used the stale id on the wake path; the retry found the
     // speaker live, so it's a single targeted play — no second transfer.
     expect(spotify.transferPlayback).toHaveBeenCalledTimes(1);
-    expect(spotify.transferPlayback).toHaveBeenCalledWith('d-stale', true);
+    expect(spotify.transferPlayback).toHaveBeenCalledWith('d-stale', false);
     // Cache overwritten with the fresh id so the next tap goes straight to live.
     expect(store['spotify-devices.json']).toEqual({ '1': 'd-fresh' });
     // Actual URI is honored via the follow-up play — this is the payoff of

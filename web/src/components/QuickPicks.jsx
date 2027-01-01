@@ -117,6 +117,9 @@ function Tile({ item, isPinned = false, editing = false, onPlay, onLongPress, on
   const timer = useRef(null);
   const fired = useRef(false);
   const startPos = useRef(null);
+  // A WS recents update can unmount this tile mid-press; without this the
+  // 550ms timer still fires and pins/unpins an item the user never held.
+  useEffect(() => () => clearTimeout(timer.current), []);
 
   function start(e) {
     if (editing) return; // long-press disabled while edit affordance is showing
